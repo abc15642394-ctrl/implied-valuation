@@ -224,8 +224,8 @@ export function decide({ V, th, state, oldPrices, newPrices, now, forceTest }) {
     const pp = (g) => `${g > 0 ? '+' : ''}${g.toFixed(1)}pp`;
 
     // **日期要列出全部不重複的，不能拿其中一檔的套用到所有檔。**
-    // 兩個交易所的日期不一樣（TWSE 結構性落後一個交易日，第三包實測過；
-    // 現在的 prices.json 就是 1378 檔 11-12 ＋ 997 檔 11-13）。
+    // 兩個交易所的日期**可能**不一樣（build 27 換掉上市的端點之後通常一樣了，
+    // 但遇到某一邊停市、或某天只有一邊有資料時仍會有兩個日期）。
     // 先前這裡寫 `crossed[0].date`，而 crossed 剛剛才按 |gap| 排過序——
     // 等於隨便挑一檔的日期去標註另一個交易所的股票，那個日期是錯的。
     // app 的橫幅 renderCloseBanner() 本來就是列出全部日期（Store.closeDates()），

@@ -278,6 +278,106 @@ def test_previous_count():
         eq("空物件回 None（當成沒有上一版）", bp.previous_count(p), None)
 
 
+# ---- 10. MI_INDEX 的回應要轉成跟 OpenAPI 同一種形狀 ----
+#
+# build 27 把上市的來源從 OpenAPI 的 STOCK_DAY_ALL 換成網站的 MI_INDEX，
+# 因為前者是隔夜批次、落後一個交易日（專案文件記了三次「TWSE 結構性落後」
+# ——那是錯的，是端點造成的）。
+#
+# 兩邊的回應形狀不同，所以在**邊界**轉換；build() 一個字都沒改。
+# 這一組就是鎖住那個轉換。
+
+def mi_payload(rows=None, date="20261222", title="115年12月22日 每日收盤行情(全部)",
+               fields=None):
+    """造一份 MI_INDEX 形狀的回應。"""
+    f = fields if fields is not None else [
+        "證券代號", "證券名稱", "成交股數", "收盤價", "漲跌價差", "本益比"]
+    data = rows if rows is not None else [
+        ["2330", "台積電", "1,000", "2,145.00", "-50.00", "21.83"],
+        ["1101", "台泥", "500", "23.65", "0.30", "67.57"],
+        ["00625K", "富邦上証正2", "0", "--", "0.00", "0.00"],
+    ]
+    return {"stat": "OK", "date": date,
+            "tables": [{"title": "價格指數", "fields": ["指數"], "data": []},
+                       {"title": title, "fields": f, "data": data}]}
+
+
+def test_normalize_twse():
+    out = bp.normalize_twse(mi_payload())
+    eq("轉出三列", len(out), 3)
+    eq("欄位名稱跟 OpenAPI 那邊一致（build() 靠這些 key 取值）",
+       sorted(out[0].keys()), ["ClosingPrice", "Code", "Date", "Name"])
+    for k in ("Code", "Name", "ClosingPrice", "Date"):
+        ok("有 %s 這個 key" % k, k in out[0], "實際是 %s" % sorted(out[0].keys()))
+    eq("代號", out[0].get("Code"), "2330")
+    eq("名稱", out[0].get("Name"), "台積電")
+    eq("收盤價原樣帶過去（千分位由 price_or_none 處理）", out[0].get("ClosingPrice"), "2,145.00")
+    # 日期在回應的 date 欄（西元 8 碼），要轉成民國 7 碼才跟其他來源一致
+    eq("西元 20261222 → 民國 1151222", out[0].get("Date"), "1151222")
+    # 用 date_or_none 不用 roc_to_ad：前者解不出來回 None，後者會 raise，
+    # 而 raise 會讓整支測試噴 traceback，紀錄上看不出是哪一條斷言在講話。
+    eq("轉出來的日期 build() 解得開", bp.date_or_none(out[0].get("Date")), "2026-12-22")
+    eq("每一列的日期都一樣（MI_INDEX 的日期在表頭不在列裡）",
+       len({r.get("Date") for r in out}), 1)
+
+    # 轉出來的東西餵進 build()，要跟 OpenAPI 形狀的來源得到一樣的結果。
+    # **代號要是唯一的**：重複的代號會互相覆蓋，去重後撞上筆數下限
+    #（第一版就是這樣寫錯的）。
+    many = [["%04d" % (3000 + i), "測試%d" % i, "1,000", "100.50", "0.50", "15.0"]
+            for i in range(1000)]
+    mi_rows = bp.normalize_twse(mi_payload(rows=[
+        ["2330", "台積電", "1,000", "2,145.00", "-50.00", "21.83"],
+        ["00625K", "富邦上証正2", "0", "--", "0.00", "0.00"],
+    ] + many))
+    openapi_rows = [{"Code": "2330", "Name": "台積電", "ClosingPrice": "2,145.00",
+                     "Date": "1151222"}] + [
+        {"Code": "%04d" % (3000 + i), "Name": "測試%d" % i,
+         "ClosingPrice": "100.50", "Date": "1151222"} for i in range(1000)]
+
+    a, _ = build_ok("MI_INDEX 形狀建得出來",
+                    sources(mi_rows, tpex(800)), today=TODAY)
+    b, _ = build_ok("OpenAPI 形狀建得出來",
+                    sources(openapi_rows, tpex(800)), today=TODAY)
+    eq("兩種形狀對 2330 的結果一樣", a.get("2330"), b.get("2330"))
+    eq("兩種形狀的檔數一樣", len(a), len(b))
+    ok("沒成交那一列（收盤價 '--'）被跳過", "00625K" not in a)
+    # build_ok 失敗時回 {}，所以這裡一律走 .get()——直接 a["2330"] 會變成 KeyError，
+    # 整支測試噴 traceback，紀錄上就看不出是哪一條斷言在講話。（實際踩到過。）
+    eq("台積電的收盤價解得出來（千分位）", (a.get("2330") or [None, None])[1], 2145.0)
+
+
+def test_normalize_twse_guards():
+    expect_exit("找不到「每日收盤行情」表 → 中止",
+                lambda: bp.normalize_twse({"date": "20261222", "tables": [
+                    {"title": "價格指數", "fields": [], "data": []}]}),
+                "找不到")
+    expect_exit("回應根本不是物件 → 中止",
+                lambda: bp.normalize_twse([1, 2, 3]), "找不到")
+    expect_exit("少了「收盤價」欄 → 中止",
+                lambda: bp.normalize_twse(mi_payload(
+                    rows=[["2330", "台積電", "1,000"]],
+                    fields=["證券代號", "證券名稱", "成交股數"])),
+                "收盤價")
+    expect_exit("日期壞掉 → 中止",
+                lambda: bp.normalize_twse(mi_payload(date="")), "日期")
+    expect_exit("日期不是 8 碼 → 中止",
+                lambda: bp.normalize_twse(mi_payload(date="2026122")), "日期")
+
+
+def test_sources_use_mi_index():
+    """結構性：不要有人把上市的來源改回那個落後一天的端點。"""
+    tw = [x for x in bp.SOURCES if x[0] == "TWSE"][0]
+    url = tw[1]
+    ok("上市用的是 MI_INDEX", "MI_INDEX" in url, url)
+    ok("而且帶 ALLBUT0999（不然會拿到四萬多列權證）", "ALLBUT0999" in url, url)
+    ok("不再用 STOCK_DAY_ALL（那支是隔夜批次，落後一個交易日）",
+       "STOCK_DAY_ALL" not in url, url)
+    ok("不寫死 date（不帶就是最新一個交易日）", "date=" not in url, url)
+    eq("TWSE 這一筆有指定正規化函式", tw[5], "twse_mi_index")
+    tp = [x for x in bp.SOURCES if x[0] == "TPEx"][0]
+    eq("上櫃那一筆不需要正規化（本來就是 OpenAPI 形狀，而且不落後）", tp[5], None)
+
+
 def run():
     test_roc()
     test_price()
@@ -288,6 +388,9 @@ def run():
     test_two_dates_or_one()
     test_shape()
     test_previous_count()
+    test_normalize_twse()
+    test_normalize_twse_guards()
+    test_sources_use_mi_index()
 
     print("通過 %d 項" % passed)
     if failures:

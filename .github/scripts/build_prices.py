@@ -8,12 +8,33 @@
 """
 import datetime, json, urllib.request
 
+# (名稱, 網址, 代號欄, 名稱欄, 收盤欄, 正規化函式)
+#
+# ## 為什麼上市不是用 OpenAPI 的 STOCK_DAY_ALL（2026-12-23 更正）
+#
+# 「TWSE 的 OpenAPI 結構性落後一個交易日」這個結論在專案裡**記了八處**
+#（workflow 註解、通知設定指南、PROGRESS 的決策 18 與第 4 節第 12／12b 條、
+#  store.js、notify.mjs、test_notify.mjs）——**全部都是錯的**。
+# 官方有在盤後更新，是我們選錯端點：`STOCK_DAY_ALL` 是 OpenAPI 的**隔夜批次**，
+# 而網站的 `MI_INDEX` 收盤後當天就有。上櫃用的那支本來就即時，
+# 所以兩個市場差一天**完全是端點造成的**。
+#
+# 台北 2026-12-23 01:19 實測（最近交易日 12-22）：
+#   STOCK_DAY_ALL → 1151221   ❌ 落後一天
+#   MI_INDEX      → 1151222   ✅
+#
+# 換過去是等價替換，已對撞驗證（同一天 12-21）：
+#   MI_INDEX(ALLBUT0999) 1382 檔 ／ STOCK_DAY_ALL 1383 檔
+#   交集 1382、**收盤價不一致 0 檔**，只差 2887Z1（台新新光己特，特別股）
+#
+# `type=ALLBUT0999` 已排除權證（42757 列 → 1406 列），不必自己寫過濾規則。
+# 不帶 `date` 參數就是最新一個交易日。
 SOURCES = [
-    # (名稱, 網址, 代號欄, 名稱欄, 收盤欄)
-    ("TWSE", "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL",
-     "Code", "Name", "ClosingPrice"),
+    ("TWSE", "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX"
+             "?type=ALLBUT0999&response=json",
+     "Code", "Name", "ClosingPrice", "twse_mi_index"),
     ("TPEx", "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_quotes",
-     "SecuritiesCompanyCode", "CompanyName", "Close"),
+     "SecuritiesCompanyCode", "CompanyName", "Close", None),
 ]
 
 # 每個來源的下限。**不要用一個共用的鬆數字。**
@@ -52,6 +73,45 @@ def roc_to_ad(d):
     if len(d) != 7 or not d.isdigit():
         raise ValueError("看不懂的日期格式: %r" % d)
     return "%04d-%s-%s" % (int(d[:3]) + 1911, d[3:5], d[5:7])
+
+
+def normalize_twse(payload):
+    """把 MI_INDEX 的回應轉成跟其他來源同一種形狀（一列一個 dict）。
+
+    MI_INDEX 回的是 {date, tables:[{title, fields, data}]}，而 OpenAPI 回的是
+    [{...}, ...]。**在邊界轉換，不要讓 build() 去認兩種形狀**——那支是純函式，
+    它愈單純，測試愈能真的測到判斷邏輯。
+
+    日期在回應的 `date` 欄（西元 8 碼），不在每一列裡；這裡轉成民國 7 碼，
+    跟其他來源一致，build() 的 date_or_none() 就完全不用改。
+    """
+    tables = payload.get("tables") if isinstance(payload, dict) else None
+    hit = [t for t in (tables or []) if "每日收盤行情" in str(t.get("title", ""))]
+    if not hit:
+        raise SystemExit("TWSE 的回應裡找不到「每日收盤行情」表，格式可能變了，中止不寫檔")
+    table = hit[0]
+    idx = {f: i for i, f in enumerate(table.get("fields") or [])}
+    for need in ("證券代號", "證券名稱", "收盤價"):
+        if need not in idx:
+            raise SystemExit("TWSE 的「每日收盤行情」表少了「%s」欄，中止不寫檔" % need)
+
+    ad = str(payload.get("date") or "")
+    if len(ad) != 8 or not ad.isdigit():
+        raise SystemExit("TWSE 的回應沒有看得懂的日期（%r），中止不寫檔" % ad)
+    roc = "%03d%s" % (int(ad[:4]) - 1911, ad[4:])
+
+    rows = []
+    for r in table.get("data") or []:
+        rows.append({
+            "Code": r[idx["證券代號"]],
+            "Name": r[idx["證券名稱"]],
+            "ClosingPrice": r[idx["收盤價"]],
+            "Date": roc,
+        })
+    return rows
+
+
+NORMALIZERS = {"twse_mi_index": normalize_twse}
 
 
 def date_or_none(v):
@@ -147,7 +207,12 @@ def main():
     # 不然寫出去的檔案會少掉半個市場的條目，而那是安靜地不見，
     # 隔天又自己回來，事後幾乎查不出來。
     prev = previous_count(OUT)
-    fetched = [(name, fetch(url), c, n, p) for name, url, c, n, p in SOURCES]
+    fetched = []
+    for name, url, c, n, p, norm in SOURCES:
+        rows = fetch(url)
+        if norm:
+            rows = NORMALIZERS[norm](rows)
+        fetched.append((name, rows, c, n, p))
     out, skipped = build(fetched, prev_count=prev, today=datetime.date.today())
 
     with open(OUT, "w", encoding="utf-8") as f:

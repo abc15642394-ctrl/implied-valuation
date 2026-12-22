@@ -1,7 +1,12 @@
 name: 每日收盤價
 
-# TWSE 的 OpenAPI 結構上落後一個交易日（實測：收盤後 9 小時仍是前一天的資料），
-# 所以一天跑一次就夠，深夜再跑一次拿到的是同一份。
+# 一天跑一次就夠。
+#
+# ⚠️ 這裡原本寫「TWSE 的 OpenAPI 結構上落後一個交易日」——**那是錯的**，
+# 而且同一句話在專案裡記了三次。官方盤後就有更新，落後的是我們選的那個端點：
+# `STOCK_DAY_ALL` 是 OpenAPI 的隔夜批次，而網站的 `MI_INDEX` 收盤後當天就有。
+# build 27 把上市的來源換成 MI_INDEX 之後，兩個市場的日期天然同步
+# （細節見 .github/scripts/build_prices.py 的 SOURCES 註解）。
 on:
   schedule:
     - cron: '0 10 * * 1-5'      # UTC，即台北時間平日 18:00
