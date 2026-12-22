@@ -44,15 +44,34 @@ jobs:
       - name: 留下上一版收盤價給通知比較
         run: git show HEAD:docs/prices.json > /tmp/prev.json || echo '{}' > /tmp/prev.json
 
+      # 族群頁要用的三個檔案。**一定要排在 build_prices.py 後面**：
+      # build_market.py 讀 docs/prices.json 決定要收哪些代號。
+      #
+      # 這兩步失敗不該擋住收盤價。收盤價是這個 workflow 最重要的產出，
+      # 而族群頁是「想看才開」的加分頁——它的資料沒更新，頁面會顯示舊的那一份，
+      # 不會壞掉。所以 continue-on-error，但仍然會在 Actions 頁面標成黃色，
+      # 連續幾天沒更新還是看得出來。
+      - name: 抓取族群頁的市場資料
+        continue-on-error: true
+        run: python3 .github/scripts/build_market.py
+
+      - name: 追加今天的漲跌幅到歷史檔
+        continue-on-error: true
+        run: python3 .github/scripts/build_history.py
+
+      # commit 範圍是五個資料檔，不只收盤價。
+      # 用 `git diff --quiet --` 一次檢查全部：只要任何一個有變就 commit。
+      # （`git add` 之後再 diff 是看不到東西的，所以順序不能換。）
       - name: 有變動才 commit
         run: |
-          if git diff --quiet -- docs/prices.json; then
-            echo "內容沒變，不 commit"
+          FILES="docs/prices.json docs/market.json docs/history.json docs/indices.json docs/eps-history.json"
+          if git diff --quiet -- $FILES; then
+            echo "五個資料檔都沒變，不 commit"
             exit 0
           fi
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add docs/prices.json
+          git add $FILES
           git commit -m "收盤價：$(date -u '+%Y-%m-%d')"
           git push
 
@@ -81,15 +100,26 @@ jobs:
           FORCE_TEST: ${{ inputs.test_push }}
         run: node .github/scripts/notify.mjs --new docs/prices.json --old /tmp/prev.json
 
-      # 四套純函式的測試，不裝東西、不碰網路、不需要 secret。放在最後：
+      # 六套純函式的測試，不裝東西、不碰網路、不需要 secret。放在最後：
       # 它們擋不住今天的收盤價，但一旦有人改壞了判斷邏輯，這裡會紅。
       #   test_notify — 通知要不要推、推什麼、log 不能印出估值
-      #   test_store  — 資料層（同步設定、推播訂閱狀態、秘密不進 state、手機卡片欄位）
+      #   test_store  — 資料層（同步設定、推播訂閱狀態、秘密不進 state、手機卡片欄位、
+      #                 族群頁的接線與懶快取）
       #   test_match  — 從 LINE 訊息找出是哪一檔的那套規則
+      #   test_groups — 族群計算（null 不是 0、區間漲幅要串起來、官方指數只有上市有）
       #   test_prices — 收盤價管線（一列壞資料不能殺掉整天、少一大批要擋、資料源凍結要報）
-      - name: 跑四套測試
+      #   test_market — 族群頁的資料層（本益比 ≤ 0 不可以相除、兩個市場的欄位名不一樣、
+      #                 收盤價與本益比要同一天、除權息要用漲跌價差回推）
+      #
+      # ⚠️ test_groups 與 test_market 會讀 docs/ 底下的真實資料檔。
+      # 上面那兩步是 continue-on-error，所以檔案可能是舊的——那不影響這些斷言，
+      # 它們測的是「形狀對不對」（天數一致、沒有 Infinity、eps4q ＝ close ÷ pe），
+      # 不是「今天的數字是多少」。
+      - name: 跑六套測試
         run: |
           node .github/scripts/test_notify.mjs
           node .github/scripts/test_store.mjs
           node .github/scripts/test_match.mjs
+          node .github/scripts/test_groups.mjs
           python3 .github/scripts/test_prices.py
+          python3 .github/scripts/test_market.py
