@@ -1442,6 +1442,18 @@
     return out;
   }
 
+  // 加權指數在 history.json 裡用的假代號。它不是股票，所以不會進任何族群
+  //（groupList 只看 market.json 的 ind，而 market.json 裡沒有這個鍵）。
+  var TWII_KEY = '_TWII';
+
+  // 加權指數的每日序列。有了它，走勢圖的 benchmark 才跟別的線是同一回事
+  //（區間累積漲幅）。**回補前產生的 history.json 沒有這個鍵**，
+  // 那時候回空陣列，頁面就不畫它，而不是畫一個「只有今天」的假比較。
+  function twiiSeries(from, to) { return cumSeries(TWII_KEY, from, to); }
+  function hasTwiiSeries() {
+    return !!(gdata && Array.isArray(gdata.pct[TWII_KEY]));
+  }
+
   function latestEps(ticker) {
     if (!gdata) return null;
     var m = gdata.eps[String(ticker || '').trim()];
@@ -1537,6 +1549,8 @@
     officialPct: officialPct,
     groupRanking: groupRanking,
     unknownMembers: unknownMembers,
+    twiiSeries: twiiSeries,
+    hasTwiiSeries: hasTwiiSeries,
     latestEps: latestEps,
     closeOf: closeOf,
     hasCloses: hasCloses,

@@ -71,7 +71,10 @@ function files(over = {}) {
         '2454': [-1.0, 50.0, 50.0],
         '1815': [0.5, -50.0, -50.0],
         '5555': [2.0, null, 0.0],
-        '00400A': [0.1, 0.2, -2.98]
+        '00400A': [0.1, 0.2, -2.98],
+        // 加權指數。**它跟股票存在同一份檔案裡**，所以 benchmark 跟別條線
+        // 畫的是同一種東西（區間累積漲幅），不是「今天漲跌%」。
+        '_TWII': [0.3, -1.0, -2.16]
       }
     },
     'indices.json': {
@@ -293,6 +296,39 @@ async function testUnknown() {
   eq('等權平均就是那一家的值', ghost.equal, -50);
 }
 
+// ---- 8.5 加權指數的每日序列 ----
+
+async function testTwii() {
+  const S = await withData();
+  ok('有加權指數的每日序列', S.hasTwiiSeries());
+  const t = S.twiiSeries(0, 2);
+  eq('序列長度 ＝ 天數', t.length, 3);
+  eq('第一天是 0', t[0], 0);
+  near('第三天 ＝ 串起來的累積', t[2], (0.99 * (1 - 0.0216) - 1) * 100);
+
+  // **回補前產生的 history.json 沒有 _TWII。** 那時候要回空陣列，
+  // 頁面就不畫 benchmark——而不是拿「今天的漲跌%」當一個點硬湊，
+  // 那會跟別條線的區間累積並排顯示，看起來像同一種東西。
+  const noTwii = files();
+  const pct = {};
+  Object.keys(noTwii['history.json'].pct).forEach((k) => {
+    if (k !== '_TWII') pct[k] = noTwii['history.json'].pct[k];
+  });
+  noTwii['history.json'] = { dates: DATES, pct };
+  const S2 = loadStore(noTwii);
+  S2.load();
+  await S2.loadGroupData();
+  ok('沒有 _TWII 時 hasTwiiSeries 是 false', !S2.hasTwiiSeries());
+  eq('而且 twiiSeries 回空陣列', S2.twiiSeries(0, 2), []);
+  ok('其他族群照常算得出來', S2.groupRanking().length > 0);
+
+  // 加權指數不是股票，所以不可以變成一條「族群」
+  const keys = S.groupList().map((g) => g.key);
+  ok('_TWII 不會出現在族群清單裡',
+    keys.every((k) => k.indexOf('_TWII') === -1), keys.join(','));
+  eq('也不會被當成找不到的成員', S.unknownMembers().filter((x) => x.ticker === '_TWII'), []);
+}
+
 // ---- 9. 季 EPS ----
 
 async function testEps() {
@@ -318,6 +354,8 @@ async function testBeforeLoad() {
   eq('載入前 groupRanking 回空陣列', S.groupRanking(), []);
   eq('載入前 unknownMembers 回空陣列', S.unknownMembers(), []);
   eq('載入前 latestEps 回 null', S.latestEps('2330'), null);
+  eq('載入前 twiiSeries 回空陣列', S.twiiSeries(0, 2), []);
+  ok('載入前 hasTwiiSeries 是 false', !S.hasTwiiSeries());
   eq('載入前 officialPct 回 null', S.officialPct({ kind: 'ind', mkt: '上市', name: '半導體業' }), null);
   const a = S.equalAvg(['2330'], 0);
   eq('載入前 equalAvg 回 null／0 家', [a.pct, a.used], [null, 0]);
@@ -381,6 +419,7 @@ async function run() {
   await testOfficial();
   await testList();
   await testUnknown();
+  await testTwii();
   await testEps();
   await testBeforeLoad();
   testRealFiles();

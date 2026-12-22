@@ -62,13 +62,49 @@ def pct_of(close, change):
     return round(change / prev * 100, 2)
 
 
+TWII_KEY = "_TWII"      # 加權指數在 history.json 裡用的假代號
+
+
+def mi_tables(payload, needle):
+    tables = payload.get("tables") if isinstance(payload, dict) else None
+    return [t for t in (tables or []) if needle in str(t.get("title", ""))]
+
+
+def twii_pct(payload):
+    """加權指數當天的漲跌%。抓不到回 None（那天就不畫 benchmark，不要瞎掰）。
+
+    **一定要連同每日序列一起存。** 只存「今天的漲跌%」的話，走勢圖的圖例會
+    把它跟別條線的「區間累積漲幅」並排顯示——−2.16% 擺在 +19.10% 旁邊，
+    看起來像同一種東西，其實一個是一天、一個是十天。那是會誤導人的。
+    """
+    hit = mi_tables(payload, "價格指數")
+    if not hit:
+        return None
+    t = hit[0]
+    idx = {f: i for i, f in enumerate(t.get("fields") or [])}
+    for need in ("指數", "漲跌百分比(%)", "漲跌(+/-)"):
+        if need not in idx:
+            return None
+    for r in t.get("data") or []:
+        if str(r[idx["指數"]]).strip() != "發行量加權股價指數":
+            continue
+        v = to_float(r[idx["漲跌百分比(%)"]])
+        if v is None:
+            return None
+        sign = str(r[idx["漲跌(+/-)"]])
+        if "green" in sign or "-" in sign:
+            v = -abs(v)
+        return round(v, 2)
+    return None
+
+
 def twse_day(day):
-    """上市某一天的 {代號: 漲跌%}。那一天沒有資料回 None。"""
+    """上市某一天的 {代號: 漲跌%}，外加加權指數（鍵是 _TWII）。
+    那一天沒有資料回 None。"""
     url = ("https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX"
            "?date=%s&type=ALLBUT0999&response=json" % day.strftime("%Y%m%d"))
     payload = fetch(url)
-    tables = payload.get("tables") if isinstance(payload, dict) else None
-    hit = [t for t in (tables or []) if "每日收盤行情" in str(t.get("title", ""))]
+    hit = mi_tables(payload, "每日收盤行情")
     if not hit or not hit[0].get("data"):
         return None
     t = hit[0]
@@ -89,7 +125,12 @@ def twse_day(day):
         p = pct_of(close, chg)
         if code and p is not None:
             out[code] = p
-    return out or None
+    if not out:
+        return None
+    tw = twii_pct(payload)
+    if tw is not None:
+        out[TWII_KEY] = tw
+    return out
 
 
 def tpex_day(day):

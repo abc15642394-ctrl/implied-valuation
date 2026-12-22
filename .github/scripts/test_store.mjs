@@ -395,6 +395,124 @@ function testMainCardColumns() {
     'aiRowHtml 不再加 expanded，展開互動壞了');
   ok('而且 CSS 那一半也還在（#aiTable 的 tr.expanded 規則）',
     /#aiTable tbody tr\.expanded/.test(css), '#aiTable 的 expanded 規則被刪掉了');
+  // 族群頁的兩張表也要走同一套卡片規則：**每一欄都要有明確的 order**，
+  // 沒有的會被 CSS 排到最前面（order 預設 0），卡片第一格就不是代號／族群名了。
+  cardColumns({
+    name: '排行榜', attr: 'gcol', table: '.rank-table', first: 'name',
+    source: app.slice(app.indexOf('function rankRowHtml'), app.indexOf('function renderRanking'))
+  });
+  cardColumns({
+    name: '成員表', attr: 'mcol', table: '.member-table', first: 'ticker',
+    source: app.slice(app.indexOf('function renderMembers'), app.indexOf('function rangeFrom'))
+  });
+
+  function cardColumns(spec) {
+    // 排行榜直接寫 data-gcol="..."；成員表走 td('ticker', ...) 那個小工具
+    const cols = [];
+    const re1 = new RegExp('data-' + spec.attr + '="([a-zA-Z0-9_]+)"', 'g');
+    for (const m of spec.source.matchAll(re1)) if (cols.indexOf(m[1]) === -1) cols.push(m[1]);
+    for (const m of spec.source.matchAll(/\+ td\('([a-zA-Z0-9_]+)'/g)) {
+      if (cols.indexOf(m[1]) === -1) cols.push(m[1]);
+    }
+    ok(spec.name + ' 發得出欄位', cols.length >= 4, '只找到 ' + cols.length + ' 欄：' + cols.join('、'));
+
+    const orders = {};
+    const re2 = new RegExp('\\' + spec.table + ' tbody td\\[data-' + spec.attr
+      + '="([a-zA-Z0-9_]+)"\\][^{]*\\{([^}]*)\\}', 'g');
+    for (const m of css.matchAll(re2)) {
+      const o = m[2].match(/order:\s*(\d+)/);
+      if (o) orders[m[1]] = parseInt(o[1], 10);
+    }
+    const unplaced = cols.filter((c) => orders[c] === undefined);
+    ok(spec.name + ' 的每一欄在手機卡片上都有明確的 order',
+      unplaced.length === 0, '沒有歸屬的欄位：' + unplaced.join('、'));
+
+    const ghosts = Object.keys(orders).filter((c) => cols.indexOf(c) === -1).sort();
+    ok(spec.name + ' 的 CSS 沒有指名不存在的欄位', ghosts.length === 0,
+      '幽靈欄位：' + ghosts.join('、'));
+
+    const first = cols.slice().sort((a, b) => orders[a] - orders[b])[0];
+    eq(spec.name + ' 卡片的第一格', first, spec.first);
+  }
+}
+
+// 族群頁幾條「改壞了不會有語法錯、但行為就錯了」的結構性保護。
+function testGroupsPageWiring() {
+  const app = read('docs/app.js');
+  const html = read('docs/index.html');
+  const css = read('docs/app.css');
+  const sw = read('docs/sw.js');
+  const code = codeOnly(app);
+
+  // 分頁是從 DOM 長出來的，所以 HTML 少一半就等於整頁不存在
+  ok('index.html 有族群分頁的按鈕', /data-tab="groups" data-view="viewGroups"/.test(html));
+  ok('index.html 有對應的 view', /id="viewGroups"/.test(html));
+  ok('render() 會畫族群頁', /\n\s*renderGroups\(\);/.test(code));
+  ok('init() 會綁族群頁的事件', /\n\s*wireGroups\(\);/.test(code));
+
+  // **懶載入**：五個資料檔不可以進 install 時的預快取清單，
+  // 進去就等於安裝時全抓（約 1MB），那把懶載入整個抵銷掉。
+  const dataLine = (sw.match(/var DATA = \[[^\]]*\]/) || [''])[0];
+  ['market', 'history', 'indices', 'groups', 'eps-history'].forEach((f) => {
+    ok('sw.js 的預快取清單沒有 ' + f + '.json（否則等於沒有懶載入）',
+      dataLine.indexOf(f + '.json') === -1, dataLine);
+  });
+  // 但它們一定要走 isData()（network-first），否則會掉到 cache-first 永遠不更新
+  const isData = (sw.match(/function isData[\s\S]*?\n}/) || [''])[0];
+  ['prices', 'market', 'history', 'indices', 'groups', 'eps-history'].forEach((f) => {
+    ok('sw.js 的 isData() 認得 ' + f + '.json', isData.indexOf(f) !== -1, isData);
+  });
+
+  // fmtSigned 撞名的那個坑：app.js 裡每個函式只能宣告一次。
+  // 同名的後者會把前者整個蓋掉（宣告會提升），而語法檢查不會抱怨。
+  const names = {};
+  for (const m of app.matchAll(/^  function ([A-Za-z0-9_$]+)/gm)) {
+    names[m[1]] = (names[m[1]] || 0) + 1;
+  }
+  eq('app.js 沒有重複宣告的函式（後者會靜默蓋掉前者）',
+    Object.keys(names).filter((k) => names[k] > 1), []);
+
+  // 官方指數那一欄只有上市產業有值。頁面不可以在那一格「補」自己算的數字。
+  ok('官方欄是 null 時直接顯示「—」，沒有拿等權數字頂替',
+    /r\.official === null/.test(code) && code.indexOf('r.official || r.equal') === -1);
+
+  // 加權指數只在真的有每日序列時才疊上去
+  ok('沒有 _TWII 的每日序列就不疊加權指數', /Store\.hasTwiiSeries\(\)/.test(code));
+
+  // **台股慣例：紅漲綠跌。** 這跟 app 其他地方的訊號色（綠＝對你有利）相反，
+  // 而且那是對的——這一頁顯示的是當日漲跌，他每天看的看盤軟體都是紅漲綠跌，
+  // 沿用 .delta 的話一眼掃排行榜就會讀反。
+  // 有人「順手修正」成跟別處一致的話，這幾條會紅。
+  // 只看族群頁那一段：deltaHtml() 在「跟上一筆比」那裡用 .delta 是正當的
+  const gBlock = codeOnly(app.slice(
+    app.indexOf('// ======================= 族群頁'),
+    app.indexOf('// 分頁清單從 DOM 長出來')));
+  ok('族群頁那一段夠長（切片的錨點還在）', gBlock.length > 3000, String(gBlock.length));
+  ok('族群頁的漲跌不用 .delta（那是訊號色，綠＝漲，會讀反）',
+    gBlock.indexOf('class="delta ') === -1, '族群頁又用回 .delta 了');
+  ok('用的是自己那一組 gp-up／gp-down', /gp-up/.test(gBlock) && /gp-down/.test(gBlock));
+  ok('CSS 裡 gp-up 是紅色（--bad）', /\.gp-delta\.gp-up\s*\{[^}]*var\(--bad\)/.test(css),
+    '漲變成綠色了');
+  ok('CSS 裡 gp-down 是綠色（--good）', /\.gp-delta\.gp-down\s*\{[^}]*var\(--good\)/.test(css),
+    '跌變成紅色了');
+  ok('頁面上有說明兩套顏色並存', /紅漲綠跌/.test(html));
+
+  // 族群頁要把篩選列與筆數列藏起來（它們在這一頁一個都不作用）。
+  // **display: flex 會蓋掉 [hidden] 的 display: none**（UA 規則特異性比 class 低），
+  // 所以光設 .hidden = true 沒有用，CSS 那一條缺了就等於沒藏。
+  // 這個專案已經為七個 flex 容器各踩過一次這個坑了。
+  ok('族群頁會把篩選列藏起來（JS 那一半）', /\.filters'\)/.test(code) || /querySelector\('\.filters'\)/.test(code));
+  ok('.filters[hidden] 有對應的 display: none（CSS 那一半）',
+    /\.filters\[hidden\][^{]*\{[^}]*display:\s*none/.test(css),
+    'display: flex 會蓋掉 [hidden]，少這條就等於沒藏');
+  ok('.status-bar[hidden] 也有',
+    /\.status-bar\[hidden\][^{]*\{[^}]*display:\s*none/.test(css)
+      || /\.filters\[hidden\],\s*\.status-bar\[hidden\][^{]*\{[^}]*display:\s*none/.test(css));
+
+  // 官方產業的家數下限
+  ok('家數太少的官方產業不進排行榜', /IND_MIN_MEMBERS/.test(code));
+  ok('但主題族群不套這條下限', /r\.kind !== 'ind' \|\| r\.count >= IND_MIN_MEMBERS/.test(code));
+
 }
 
 // ---- 7c. 結構性檢查：帶入鍵問的是「是不是副本」，不是「能不能推」----
@@ -473,6 +591,7 @@ const run = async () => {
   await testLostVsOff();
   testCopyFallbackOrdering();
   testMainCardColumns();
+  testGroupsPageWiring();
   testPendingCloseUsesReplica();
   testG610Default();
   testBuildNumbers();

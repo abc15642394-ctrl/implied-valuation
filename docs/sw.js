@@ -13,10 +13,19 @@ var ASSETS = ['manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'apple-tou
 // 每天會變的資料檔。刻意不放進 ASSETS：ASSETS 是 cache-first 的意思，
 // 而這個檔案一旦 cache-first 就會被永遠凍結在第一次抓到的版本。
 // 它的抓取策略由下面 fetch handler 裡的專屬分支決定，不是由這個清單決定。
+//
+// **只有 prices.json 在這裡。** 族群頁那五個檔案（market／history／indices／
+// groups／eps-history，合計約 1MB）刻意不列進來——列進來就是安裝時全抓，
+// 那等於把「切到族群頁才載入」這件事整個抵銷掉，而主 app 根本用不到它們。
+// 它們仍然走下面 isData() 那一支（network-first ＋ 離線回退），只是不預抓。
 var DATA = ['prices.json'];
 
+// 走 network-first ＋ 離線回退的資料檔。族群頁那五個也算，
+// 否則它們的副檔名是 .json、不符合 isShell 的正則，會掉到最下面的 cache-first
+// ——第一次抓到就再也不更新，CACHE 版本沒變的話連重裝都救不回來。
 function isData(url) {
-  return /\/prices\.json$/.test(new URL(url).pathname);
+  return /\/(prices|market|history|indices|groups|eps-history)\.json$/
+    .test(new URL(url).pathname);
 }
 
 function isShell(url) {

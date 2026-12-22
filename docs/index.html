@@ -141,6 +141,7 @@
   <button type="button" class="tab on" role="tab" id="tabList" aria-selected="true" data-tab="list" data-view="viewList">追蹤清單</button>
   <button type="button" class="tab" role="tab" id="tabSummary" aria-selected="false" data-tab="summary" data-view="viewSummary">隱含總表</button>
   <button type="button" class="tab" role="tab" id="tabAi" aria-selected="false" data-tab="ai" data-view="viewAi">AI insight</button>
+  <button type="button" class="tab" role="tab" id="tabGroups" aria-selected="false" data-tab="groups" data-view="viewGroups">族群</button>
 </div>
 
 <section class="filters">
@@ -330,6 +331,111 @@
     </table>
   </div>
 </div><!-- /#viewAi -->
+
+<!-- 族群：今天哪一群在動 → 那一群有誰 → 它們的 EPS／本益比 → 要不要估
+     五個資料檔全部懶載入，切到這一頁才抓（history.json 有 783KB）。 -->
+<div id="viewGroups" hidden>
+  <p id="groupsStatus" class="hint">切到這一頁才會載入資料…</p>
+  <p id="groupsUnknown" class="hint error-text" hidden></p>
+
+  <div id="groupsBody" hidden>
+    <p class="footnote">漲跌用<strong>台股慣例：紅漲綠跌</strong>。
+      「落差」那一欄維持這個 app 的訊號色（綠＝對你有利、紅＝不利），
+      所以同一列會看到兩套顏色——那是刻意的，不是壞掉。</p>
+
+    <div class="gp-bar">
+      <div class="seg" role="group" aria-label="排序依據">
+        <button type="button" class="seg-btn on" data-gsort="equal">成員等權</button>
+        <button type="button" class="seg-btn" data-gsort="official">官方指數</button>
+        <button type="button" class="seg-btn" data-gsort="count">家數</button>
+      </div>
+      <div class="seg" role="group" aria-label="族群種類">
+        <button type="button" class="seg-btn on" data-gkind="all">全部</button>
+        <button type="button" class="seg-btn" data-gkind="ind">官方產業</button>
+        <button type="button" class="seg-btn" data-gkind="theme">主題族群</button>
+      </div>
+      <label class="gp-chk"><input type="checkbox" id="groupsShowAll"> 顯示全部（不只前 8）</label>
+    </div>
+
+    <h3 class="sec-title">漲最多</h3>
+    <div class="table-wrap">
+      <table class="sum-table rank-table">
+        <thead><tr>
+          <th>族群</th>
+          <th class="num" title="官方類股指數，市值加權。只有上市的產業別有。">官方</th>
+          <th class="num" title="成員各自的漲跌幅取平均，每一家權重相同。">成員等權</th>
+          <th class="num" title="名目家數／當天實際有成交的家數">家數</th>
+        </tr></thead>
+        <tbody id="rankUpBody"></tbody>
+      </table>
+    </div>
+
+    <h3 class="sec-title">跌最多</h3>
+    <div class="table-wrap">
+      <table class="sum-table rank-table">
+        <thead><tr>
+          <th>族群</th>
+          <th class="num">官方</th>
+          <th class="num">成員等權</th>
+          <th class="num">家數</th>
+        </tr></thead>
+        <tbody id="rankDownBody"></tbody>
+      </table>
+    </div>
+
+    <!-- 成員表：點族群展開 -->
+    <section id="memberPanel" class="panel" hidden>
+      <h3 id="memberTitle" class="sec-title"></h3>
+      <p id="memberNote" class="hint"></p>
+      <div class="table-wrap">
+        <table class="sum-table member-table">
+          <thead><tr>
+            <th data-msort="ticker">代號</th>
+            <th data-msort="name">名稱</th>
+            <th data-msort="mkt">市場</th>
+            <th class="num" data-msort="close">收盤</th>
+            <th class="num" data-msort="pct">今日</th>
+            <th class="num" data-msort="eps4q" title="收盤價 ÷ 官方本益比。這是已公布的近四季合計，不是預估。">近四季EPS</th>
+            <th class="num" data-msort="pe">本益比</th>
+            <th class="num" data-msort="revYoY" title="官方月營收年增率。每月 10 號前公布，比季報早。">月營收年增</th>
+            <th class="num" data-msort="myEps" title="你自己估的 EPS，只有估過的那幾檔有值。">我估的EPS</th>
+            <th class="num" data-msort="gap" title="市場隱含成長率 − 你估的成長率">落差</th>
+            <th></th>
+          </tr></thead>
+          <tbody id="memberBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 走勢比較：最多自選 5 項，可混選族群與個股，外加加權指數 -->
+    <section class="panel">
+      <h3 class="sec-title">走勢比較（最多 5 項）</h3>
+      <div id="chartChips" class="gp-chips"></div>
+      <div class="gp-bar">
+        <div class="seg" role="group" aria-label="期間">
+          <button type="button" class="seg-btn" data-grange="5">近 5 日</button>
+          <button type="button" class="seg-btn on" data-grange="10">近 10 日</button>
+          <button type="button" class="seg-btn" data-grange="20">近 20 日</button>
+          <button type="button" class="seg-btn" data-grange="0">全部</button>
+        </div>
+        <div class="seg" role="group" aria-label="比較方式">
+          <button type="button" class="seg-btn on" data-gmode="pct">漲幅比較</button>
+          <button type="button" class="seg-btn" data-gmode="rank">排名比較</button>
+        </div>
+        <button type="button" id="chartPlay" class="pill">播放</button>
+        <label class="gp-chk"><input type="checkbox" id="chartTwii" checked> 疊上加權指數</label>
+      </div>
+      <div id="chartHost" class="gp-chart"></div>
+      <label class="gp-progress">
+        <span class="gp-progress-label">進度</span>
+        <input type="range" id="chartProgress" min="0" max="100" value="100" step="1">
+      </label>
+      <p id="chartSource" class="footnote"></p>
+      <p class="footnote">加入個股：在追蹤清單那一頁點「快速估一下」可以把它存進清單；
+        這裡要加別的股票，點上面任何一個族群，再從成員表點名稱。</p>
+    </section>
+  </div>
+</div><!-- /#viewGroups -->
 
 <p class="footnote">
   <span class="key c-fact">事實</span>股價與 EPS 是你抄進來的。

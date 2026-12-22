@@ -623,6 +623,7 @@
     renderDetail();
     renderSummary();
     renderAi();
+    renderGroups();
   }
 
   function filtersActive() {
@@ -2159,6 +2160,624 @@
     render();
   }
 
+  // ======================= 族群頁 =======================
+  //
+  // 一條盤後的發現流程：今天哪一群在動 → 那一群有誰、各漲多少 →
+  // 它們的 EPS／本益比長怎樣 → 值不值得花時間跑 DCF → 接回既有的快速估值。
+  //
+  // **這一頁不是估值功能，是篩選功能。** 它的產出是「要不要進下一步」的判斷，
+  // 不是合理價。所以表上的「近四季EPS」與「我估的EPS」一定要分得開——
+  // 前者是已公布的歷史（收盤價 ÷ 官方本益比），後者是他自己填的預估，
+  // 混淆會直接算錯合理價。
+  var gState = {
+    loaded: false, loading: false,
+    sort: 'equal', kind: 'all', showAll: false,
+    selected: null,
+    msort: { key: 'pct', dir: 'desc' },
+    picks: [],              // [{type:'group'|'stock', key, label}]，最多 5 項
+    range: 10, mode: 'pct', twii: true,
+    frame: null, playing: false, raf: null
+  };
+
+  var PICK_MAX = 5;
+  var PLAY_MS = 16000;       // 影片是 18 秒，這裡取 16 秒
+
+  function gData() { return Store.hasGroupData() ? Store.groupData() : null; }
+
+  // 懶載入：切到這一頁才抓。抓完重畫一次。
+  function ensureGroupData() {
+    if (gState.loaded || gState.loading) return;
+    gState.loading = true;
+    Store.loadGroupData().then(function () {
+      gState.loading = false;
+      gState.loaded = true;
+      renderGroups();
+    });
+  }
+
+  function renderGroups() {
+    // 篩選列（搜尋代號、市場、狀態、★）與筆數列是給追蹤清單那幾頁用的，
+    // 在族群頁上一個都不作用——留著只會讓人以為打字可以篩這一頁。
+    var off = activeTab === 'groups';
+    var f = document.querySelector('.filters');
+    if (f) f.hidden = off;
+    var cl = $('countLine');
+    if (cl && cl.parentNode) cl.parentNode.hidden = off;
+
+    if (activeTab !== 'groups') { stopPlay(); return; }
+    ensureGroupData();
+    var d = gData();
+    var status = $('groupsStatus');
+    $('groupsBody').hidden = !d;
+    if (!d) {
+      status.textContent = gState.loaded
+        ? '族群資料還沒產生，或這次抓不到。這一頁需要 market.json、history.json、'
+          + 'indices.json、groups.json 四個檔案，少一個就沒辦法算。其他分頁不受影響。'
+        : '載入族群資料中…（約 1MB，只有這一頁會用到）';
+      $('groupsUnknown').hidden = true;
+      return;
+    }
+
+    var last = d.dates[d.dates.length - 1];
+    status.textContent = '依 ' + last + ' 收盤・上市 ' + (d.asOf['上市'] || '—')
+      + '／上櫃 ' + (d.asOf['上櫃'] || '—') + '・加權指數 '
+      + (d.twii.chgPct === null ? '—' : gPct(d.twii.chgPct));
+
+    var unknown = Store.unknownMembers();
+    var u = $('groupsUnknown');
+    u.hidden = !unknown.length;
+    if (unknown.length) {
+      u.textContent = '這些代號在 groups.json 裡，但不在當天名錄中（可能改代號或下市）：'
+        + unknown.map(function (x) { return x.ticker; }).join('、')
+        + '。那幾檔不計入族群平均。';
+    }
+
+    renderRanking();
+    renderMembers();
+    renderChart();
+  }
+
+  // ---- 排行榜 ----
+
+  // 官方產業裡有「只有 1–2 家」的分類（實測上櫃電器電纜只有 1 家）。
+  // 那種「族群」的等權平均就是那一檔自己，放進排行榜只是噪音，
+  // 而這一頁要找的是「整群在動」。**主題族群不套這條**——那是他自己圈的，
+  // 他圈兩家就是真的只要那兩家。
+  var IND_MIN_MEMBERS = 3;
+
+  function rankRows() {
+    var rows = Store.groupRanking().filter(function (r) {
+      return r.kind !== 'ind' || r.count >= IND_MIN_MEMBERS;
+    });
+    if (gState.kind !== 'all') {
+      rows = rows.filter(function (r) { return r.kind === gState.kind; });
+    }
+    // 排序欄位沒有值的排到最後，不要讓 null 擠在最前面假裝是最大或最小
+    var key = gState.sort;
+    var val = function (r) {
+      if (key === 'count') return r.count;
+      return r[key];
+    };
+    return rows.filter(function (r) { return val(r) !== null && val(r) !== undefined; })
+      .sort(function (a, b) { return val(b) - val(a); })
+      .concat(rows.filter(function (r) { return val(r) === null || val(r) === undefined; }));
+  }
+
+  function groupLabel(r) { return r.parent + '｜' + r.name; }
+
+  function rankRowHtml(r) {
+    var on = gState.selected === r.key;
+    var picked = gState.picks.some(function (p) { return p.type === 'group' && p.key === r.key; });
+    return '<tr class="rank-row' + (on ? ' on' : '') + '" data-gkey="' + esc(r.key) + '">'
+      + '<td data-gcol="name" data-label="族群">'
+      + (picked ? '<span class="gp-dot" aria-label="已加入走勢圖"></span>' : '')
+      + esc(groupLabel(r))
+      + (r.kind === 'theme' ? '<span class="gp-tag">主題</span>' : '') + '</td>'
+      + '<td class="num" data-gcol="official" data-label="官方">' + (r.official === null
+          ? '<span class="gp-na" title="上櫃產業與主題族群沒有官方類股指數">—</span>'
+          : deltaSpan(r.official)) + '</td>'
+      + '<td class="num" data-gcol="equal" data-label="成員等權">'
+      + (r.equal === null ? '—' : deltaSpan(r.equal)) + '</td>'
+      + '<td class="num gp-count-cell" data-gcol="count" data-label="家數">' + r.count
+      + (r.used !== r.count ? '<span class="gp-used" title="當天實際有成交的家數">／' + r.used + '</span>' : '')
+      + '</td></tr>';
+  }
+
+  function renderRanking() {
+    var rows = rankRows();
+    var n = gState.showAll ? rows.length : 8;
+    var withVal = rows.filter(function (r) {
+      var v = gState.sort === 'count' ? r.count : r[gState.sort];
+      return v !== null && v !== undefined;
+    });
+    var up = withVal.slice(0, n);
+    var down = withVal.slice(-n).reverse();
+    $('rankUpBody').innerHTML = up.map(rankRowHtml).join('')
+      || '<tr><td colspan="4" class="empty-rec">沒有可以排的族群。</td></tr>';
+    $('rankDownBody').innerHTML = down.map(rankRowHtml).join('')
+      || '<tr><td colspan="4" class="empty-rec">沒有可以排的族群。</td></tr>';
+    document.querySelectorAll('#viewGroups [data-gsort]').forEach(function (b) {
+      b.classList.toggle('on', b.dataset.gsort === gState.sort);
+    });
+    document.querySelectorAll('#viewGroups [data-gkind]').forEach(function (b) {
+      b.classList.toggle('on', b.dataset.gkind === gState.kind);
+    });
+  }
+
+  // ---- 成員表 ----
+
+  function selectedGroup() {
+    if (!gState.selected) return null;
+    var hit = Store.groupList().filter(function (g) { return g.key === gState.selected; });
+    return hit.length ? hit[0] : null;
+  }
+
+  // 一列成員的全部欄位。我估的 EPS／落差來自既有的追蹤清單，
+  // 找不到就是 null（代表「這一檔我還沒看過」，那本身就是有用的訊息）。
+  function memberRow(code, lastIdx) {
+    var m = Store.marketOf(code) || {};
+    var c = Store.closeOf(code);
+    var st = Store.findByTicker('TW', code);
+    var rec = st ? Store.latestPricedRecord(st.id) : null;
+    var comp = rec ? computeRecord(rec, settings()) : null;
+    return {
+      ticker: code,
+      name: (c && c.name) || (st && st.name) || '—',
+      mkt: m.mkt || null,
+      close: (typeof m.close === 'number' ? m.close : (c ? c.price : null)),
+      pct: Store.pctAt(code, lastIdx),
+      eps4q: (typeof m.eps4q === 'number') ? m.eps4q : null,
+      pe: (typeof m.pe === 'number') ? m.pe : null,
+      revYoY: (typeof m.revYoY === 'number') ? m.revYoY : null,
+      myEps: rec ? rec.eps : null,
+      gap: (comp && comp.gap !== null && isFinite(comp.gap)) ? comp.gap : null,
+      stockId: st ? st.id : null
+    };
+  }
+
+  function sortMembers(rows) {
+    var k = gState.msort.key, dir = gState.msort.dir === 'asc' ? 1 : -1;
+    var text = (k === 'ticker' || k === 'name' || k === 'mkt');
+    var has = rows.filter(function (r) { return r[k] !== null && r[k] !== undefined; });
+    var none = rows.filter(function (r) { return r[k] === null || r[k] === undefined; });
+    has.sort(function (a, b) {
+      if (text) return String(a[k]).localeCompare(String(b[k]), 'zh-Hant') * dir;
+      return (a[k] - b[k]) * dir;
+    });
+    return has.concat(none);          // 沒有值的一律排最後，不管升冪降冪
+  }
+
+  function renderMembers() {
+    var g = selectedGroup();
+    var panel = $('memberPanel');
+    panel.hidden = !g;
+    if (!g) return;
+    var d = gData();
+    var lastIdx = d.dates.length - 1;
+    var rows = sortMembers(g.members.map(function (c) { return memberRow(c, lastIdx); }));
+
+    var e = Store.equalAvg(g.members, lastIdx);
+    $('memberTitle').textContent = g.parent + '｜' + g.name;
+    $('memberNote').innerHTML = '成員 ' + g.members.length + ' 家'
+      + (e.used !== g.members.length ? '（當天有成交 ' + e.used + ' 家）' : '')
+      + '・等權平均 ' + (e.pct === null ? '—' : gPct(e.pct))
+      + (g.note ? '・' + esc(g.note) : '')
+      + '<br><strong>「近四季EPS」是已公布的歷史數字</strong>（收盤價 ÷ 官方本益比），'
+      + '不是預估；「我估的EPS」才是你自己填的那個。兩者不要混著看。';
+
+    $('memberBody').innerHTML = rows.map(function (r) {
+      var eps = Store.latestEps(r.ticker);
+      var td = function (col, label, html, cls) {
+        return '<td' + (cls ? ' class="' + cls + '"' : '') + ' data-mcol="' + col
+          + '" data-label="' + label + '">' + html + '</td>';
+      };
+      return '<tr data-mticker="' + esc(r.ticker) + '">'
+        + td('ticker', '代號', esc(r.ticker))
+        + td('name', '名稱', '<button type="button" class="gp-link" data-gpick-stock="'
+            + esc(r.ticker) + '" title="加進走勢圖">' + esc(r.name) + '</button>')
+        + td('mkt', '市場', '<span class="mkt">' + esc(r.mkt || '—') + '</span>')
+        + td('close', '收盤', r.close === null ? '—' : fmtNum(r.close), 'num')
+        + td('pct', '今日', r.pct === null ? '—' : deltaSpan(r.pct), 'num')
+        + td('eps4q', '近四季EPS', (r.eps4q === null ? '—' : fmtNum(r.eps4q))
+            + (eps ? '<span class="gp-used" title="官方最新一季（累計）：' + esc(eps.quarter)
+                + ' ' + eps.eps + ' 元，已累積 ' + eps.quarters + ' 季">＊</span>' : ''), 'num')
+        + td('pe', '本益比', r.pe === null ? '—' : fmtNum(r.pe), 'num')
+        + td('revYoY', '月營收年增', r.revYoY === null ? '—' : deltaSpan(r.revYoY), 'num')
+        + td('myEps', '我估的EPS', r.myEps === null ? '—' : fmtNum(r.myEps), 'num')
+        + td('gap', '落差', r.gap === null ? '—' : gapSpan(r.gap), 'num')
+        + td('quick', '', '<button type="button" class="pill ghost sm" data-gquick="'
+            + esc(r.ticker) + '">估一下</button>')
+        + '</tr>';
+    }).join('') || '<tr><td colspan="11" class="empty-rec">這個族群沒有可顯示的成員。</td></tr>';
+
+    document.querySelectorAll('.member-table thead th[data-msort]').forEach(function (th) {
+      th.classList.toggle('sorted', th.dataset.msort === gState.msort.key);
+      th.classList.toggle('asc', th.dataset.msort === gState.msort.key && gState.msort.dir === 'asc');
+    });
+  }
+
+  // ---- 走勢圖 ----
+
+  function rangeFrom() {
+    var d = gData();
+    if (!d) return 0;
+    var n = gState.range;
+    if (!n || n >= d.dates.length) return 0;
+    return Math.max(0, d.dates.length - 1 - n);
+  }
+
+  // 每一條線的序列。族群走 groupSeries（買進後持有的等權），個股走 cumSeries。
+  function pickSeries(p, from, to) {
+    if (p.type === 'twii') return Store.twiiSeries(from, to);
+    if (p.type === 'stock') return Store.cumSeries(p.key, from, to);
+    var hit = Store.groupList().filter(function (g) { return g.key === p.key; });
+    return hit.length ? Store.groupSeries(hit[0].members, from, to) : [];
+  }
+
+
+
+  function pickColorIdx(i) { return i % 6; }
+
+  function ensureDefaultPicks() {
+    if (gState.picks.length) return;
+    var rows = rankRows().filter(function (r) { return r.equal !== null; });
+    if (rows.length) {
+      gState.picks.push({ type: 'group', key: rows[0].key, label: groupLabel(rows[0]) });
+    }
+    if (rows.length > 1) {
+      var lastRow = rows[rows.length - 1];
+      gState.picks.push({ type: 'group', key: lastRow.key, label: groupLabel(lastRow) });
+    }
+  }
+
+  // 加權指數只有在 history.json 裡真的有它的每日序列時才疊上去。
+  // **沒有序列就不要畫。** 只拿「今天的漲跌%」當一個點，會跟別條線的
+  // 「區間累積漲幅」並排在同一個圖例裡——−2.16% 擺在 +19.10% 旁邊，
+  // 看起來像同一種東西，其實一個是一天、一個是十天。那是會誤導人的。
+  function activePicks() {
+    var list = gState.picks.slice();
+    if (gState.twii && Store.hasTwiiSeries()) {
+      list.push({ type: 'twii', key: 'twii', label: '加權指數' });
+    }
+    return list;
+  }
+
+  function renderChips() {
+    $('chartChips').innerHTML = gState.picks.map(function (p, i) {
+      return '<span class="gp-chip c' + pickColorIdx(i) + '">' + esc(p.label)
+        + '<button type="button" class="gp-chip-x" data-gunpick="' + i + '" aria-label="移除">×</button></span>';
+    }).join('') + (gState.picks.length < PICK_MAX
+      ? '<span class="gp-chip-hint">還可以加 ' + (PICK_MAX - gState.picks.length) + ' 項（點族群或成員名稱）</span>'
+      : '<span class="gp-chip-hint">已經 5 項，要換就先移除一個</span>');
+  }
+
+  function renderChart() {
+    var d = gData();
+    if (!d) return;
+    ensureDefaultPicks();
+    renderChips();
+
+    var from = rangeFrom(), to = d.dates.length - 1;
+    var span = to - from;
+    var frame = (gState.frame === null) ? span : Math.min(gState.frame, span);
+    var picks = activePicks();
+
+    var series = picks.map(function (p) { return pickSeries(p, from, to); });
+    $('chartHost').innerHTML = chartSvg(d, from, to, frame, picks, series);
+    var prog = $('chartProgress');
+    prog.max = String(span);
+    prog.value = String(frame);
+    $('chartPlay').textContent = gState.playing ? '暫停' : '播放';
+    $('chartSource').textContent = '資料：TWSE／TPEx，' + d.dates[from] + ' ～ '
+      + d.dates[Math.min(from + frame, to)] + ' 收盤';
+
+    document.querySelectorAll('#viewGroups [data-grange]').forEach(function (b) {
+      b.classList.toggle('on', +b.dataset.grange === gState.range);
+    });
+    document.querySelectorAll('#viewGroups [data-gmode]').forEach(function (b) {
+      b.classList.toggle('on', b.dataset.gmode === gState.mode);
+    });
+  }
+
+  // 手寫 inline SVG，沿用 trendSvg() 那一套。**不引入任何外部函式庫**
+  //（這個專案沒有建置步驟，docs/ 底下零依賴）。
+  function chartSvg(d, from, to, frame, picks, series) {
+    var W = 680, H = 300, L = 56, Rt = 108, T = 20, B = 38;
+    var plotW = W - L - Rt, plotH = H - T - B;
+    var days = frame + 1;
+    if (days < 1 || !picks.length) {
+      return '<p class="hint">還沒有選任何項目，或這段期間沒有資料。</p>';
+    }
+
+    // 排名模式：把每一天的值換成名次（1 是最好）。**空值不給名次**，
+    // 否則沒有資料的那條線會被排在最後一名，看起來像「表現最差」。
+    var data = series;
+    if (gState.mode === 'rank') {
+      data = series.map(function () { return []; });
+      for (var i = 0; i < days; i++) {
+        var live = [];
+        for (var j = 0; j < series.length; j++) {
+          var v = series[j][i];
+          if (typeof v === 'number' && isFinite(v)) live.push({ j: j, v: v });
+        }
+        live.sort(function (a, b) { return b.v - a.v; });
+        for (var j2 = 0; j2 < series.length; j2++) data[j2].push(null);
+        live.forEach(function (x, r) { data[x.j][i] = r + 1; });
+      }
+    }
+
+    // **Y 軸只看已經畫出來的那幾天**，所以播放時會跟著自動縮放（照影片的行為）。
+    var vals = [];
+    data.forEach(function (row) {
+      for (var i = 0; i < days && i < row.length; i++) {
+        var v = row[i];
+        if (typeof v === 'number' && isFinite(v)) vals.push(v);
+      }
+    });
+    if (!vals.length) return '<p class="hint">這段期間沒有可畫的資料。</p>';
+
+    var lo = Math.min.apply(null, vals), hi = Math.max.apply(null, vals);
+    var rank = gState.mode === 'rank';
+    var step = 1;
+    if (rank) {
+      // **lo 與 hi 刻意顛倒**：y() 是「值越大畫越高」，而名次是越小越好。
+      // 不顛倒的話第 1 名會畫在最底下，跟所有人對「排名圖」的直覺相反。
+      lo = picks.length + 0.5;
+      hi = 0.5;
+    }
+    else {
+      if (hi - lo < 1) { hi += 1; lo -= 1; }
+      step = niceStep(hi - lo, 5);
+      // **只留 6% 的邊，不要把上下界對齊到 step 的整數倍。**
+      // 對齊會把 −20.1% 撐成 −40%，整張圖下半部空白，線全擠在上半——
+      // 而這張圖的重點就是「誰拉開了誰」，壓扁就看不出來。
+      // 格線仍然落在 step 的整數倍上，所以刻度還是整齊的。
+      var pad = (hi - lo) * 0.06;
+      lo -= pad;
+      hi += pad;
+    }
+
+    var x = function (i) { return days === 1 ? L + plotW / 2 : L + i * plotW / (Math.max(1, to - from)); };
+    var y = function (v) { return T + plotH - (v - lo) / (hi - lo) * plotH; };
+
+    var svg = '';
+    // 當前日期的大字浮水印（照影片）
+    svg += '<text class="gp-watermark" x="' + (L + plotW / 2) + '" y="' + (T + plotH / 2 + 18) + '">'
+      + esc(d.dates[Math.min(from + frame, to)]) + '</text>';
+
+    if (rank) {
+      for (var r2 = 1; r2 <= picks.length; r2++) {
+        svg += '<line class="grid" x1="' + L + '" y1="' + y(r2).toFixed(1)
+          + '" x2="' + (W - Rt) + '" y2="' + y(r2).toFixed(1) + '"/>'
+          + '<text class="tick-y" x="' + (L - 7) + '" y="' + (y(r2) + 3.5).toFixed(1) + '">第'
+          + r2 + '</text>';
+      }
+    } else {
+      for (var v2 = Math.ceil(lo / step) * step; v2 <= hi + 1e-9; v2 += step) {
+        var yy = y(v2);
+        svg += '<line class="grid' + (Math.abs(v2) < 1e-9 ? ' zero' : '') + '" x1="' + L
+          + '" y1="' + yy.toFixed(1) + '" x2="' + (W - Rt) + '" y2="' + yy.toFixed(1) + '"/>'
+          + '<text class="tick-y" x="' + (L - 7) + '" y="' + (yy + 3.5).toFixed(1) + '">'
+          + v2.toFixed(Math.abs(step) < 1 ? 1 : 0) + '%</text>';
+      }
+    }
+
+    var everyN = Math.ceil((to - from + 1) / 7);
+    for (var i2 = 0; i2 < days; i2++) {
+      if (i2 % everyN !== 0 && i2 !== days - 1) continue;
+      svg += '<text class="tick-x" x="' + x(i2).toFixed(1) + '" y="' + (H - B + 16) + '">'
+        + esc(String(d.dates[from + i2] || '').slice(5)) + '</text>';
+    }
+
+    // 每一條線
+    var labels = [];
+    data.forEach(function (row, j) {
+      var pts = [];
+      for (var i = 0; i < days && i < row.length; i++) {
+        var v = row[i];
+        if (typeof v === 'number' && isFinite(v)) pts.push(x(i).toFixed(1) + ',' + y(v).toFixed(1));
+      }
+      var cls = 'gp-line c' + pickColorIdx(j) + (picks[j].type === 'twii' ? ' dashed' : '')
+        + (picks[j].type === 'group' ? ' thick' : '');
+      if (pts.length > 1) svg += '<polyline class="' + cls + '" points="' + pts.join(' ') + '"/>';
+      else if (pts.length === 1) {
+        var one = pts[0].split(',');
+        svg += '<circle class="' + cls + '" cx="' + one[0] + '" cy="' + one[1] + '" r="3.5"/>';
+      }
+      // 右側標籤：找出這條線最後一個有值的點
+      var lastV = null, lastI = -1;
+      for (var k = Math.min(days, row.length) - 1; k >= 0; k--) {
+        if (typeof row[k] === 'number' && isFinite(row[k])) { lastV = row[k]; lastI = k; break; }
+      }
+      if (lastV !== null) {
+        labels.push({ j: j, v: lastV, y: y(lastV),
+                      text: picks[j].label,
+                      val: rank ? '第' + lastV : gPct(series[j][lastI]) });
+      }
+    });
+
+    // 標籤隨排名上下換位（照影片），而且不重疊：由高到低排，間距不足就往下推
+    labels.sort(function (a, b) { return a.y - b.y; });
+    var minGap = 17, prev = -999;
+    labels.forEach(function (l) {
+      l.ly = Math.max(l.y, prev + minGap);
+      prev = l.ly;
+    });
+    var overflow = labels.length ? labels[labels.length - 1].ly - (T + plotH) : 0;
+    if (overflow > 0) labels.forEach(function (l) { l.ly -= overflow; });
+    labels.forEach(function (l) {
+      svg += '<text class="gp-label c' + pickColorIdx(l.j) + '" x="' + (W - Rt + 8)
+        + '" y="' + l.ly.toFixed(1) + '">' + esc(trunc(l.text, 9)) + '</text>'
+        + '<text class="gp-label-val c' + pickColorIdx(l.j) + '" x="' + (W - Rt + 8)
+        + '" y="' + (l.ly + 13).toFixed(1) + '">' + esc(l.val) + '</text>';
+    });
+
+    // 上方進度軸。**跑完整段就不畫**——畫滿的時候它只是一條橫跨全寬的實線，
+    // 在折線圖上看起來像一條資料線，會被誤讀。
+    var span2 = to - from;
+    if (span2 > 0 && frame < span2) {
+      var pw = frame / span2;
+      svg += '<line class="gp-prog-bg" x1="' + L + '" y1="8" x2="' + (W - Rt) + '" y2="8"/>'
+        + '<line class="gp-prog" x1="' + L + '" y1="8" x2="' + (L + plotW * pw).toFixed(1) + '" y2="8"/>';
+    }
+
+    return '<svg class="trend-svg gp-svg" viewBox="0 0 ' + W + ' ' + H
+      + '" role="img" aria-label="族群與個股的走勢比較">' + svg + '</svg>';
+  }
+
+  function trunc(t, n) {
+    t = String(t || '');
+    return t.length > n ? t.slice(0, n - 1) + '…' : t;
+  }
+
+  // ---- 動畫 ----
+  //
+  // 用 requestAnimationFrame 推進，不用 setInterval：分頁切到背景時 rAF 會自己停，
+  // 回來才繼續，不會累積一堆要補的影格。
+  function startPlay() {
+    var d = gData();
+    if (!d) return;
+    var span = d.dates.length - 1 - rangeFrom();
+    if (span < 1) return;
+    stopPlay();
+    gState.playing = true;
+    var t0 = null;
+    var begin = (gState.frame === null || gState.frame >= span) ? 0 : gState.frame;
+    var step = function (ts) {
+      if (!gState.playing) return;
+      if (t0 === null) t0 = ts;
+      var p = begin / span + (ts - t0) / PLAY_MS;
+      if (p >= 1) { gState.frame = span; gState.playing = false; gState.raf = null; renderChart(); return; }
+      gState.frame = Math.round(p * span);
+      renderChart();
+      gState.raf = requestAnimationFrame(step);
+    };
+    gState.raf = requestAnimationFrame(step);
+  }
+
+  function stopPlay() {
+    if (gState.raf !== null) { cancelAnimationFrame(gState.raf); gState.raf = null; }
+    gState.playing = false;
+  }
+
+  // ---- 互動 ----
+
+  function addPick(p) {
+    if (gState.picks.some(function (x) { return x.type === p.type && x.key === p.key; })) return;
+    if (gState.picks.length >= PICK_MAX) gState.picks.shift();   // 滿了就擠掉最舊的
+    gState.picks.push(p);
+    gState.frame = null;
+  }
+
+  function wireGroups() {
+    $('viewGroups').addEventListener('click', function (ev) {
+      var t = ev.target;
+
+      var sortBtn = t.closest('[data-gsort]');
+      if (sortBtn) { gState.sort = sortBtn.dataset.gsort; renderRanking(); return; }
+
+      var kindBtn = t.closest('[data-gkind]');
+      if (kindBtn) { gState.kind = kindBtn.dataset.gkind; renderRanking(); return; }
+
+      var rangeBtn = t.closest('[data-grange]');
+      if (rangeBtn) { gState.range = +rangeBtn.dataset.grange; gState.frame = null; stopPlay(); renderChart(); return; }
+
+      var modeBtn = t.closest('[data-gmode]');
+      if (modeBtn) { gState.mode = modeBtn.dataset.gmode; renderChart(); return; }
+
+      var unpick = t.closest('[data-gunpick]');
+      if (unpick) {
+        gState.picks.splice(+unpick.dataset.gunpick, 1);
+        gState.frame = null; renderChart(); renderRanking(); return;
+      }
+
+      var pickStock = t.closest('[data-gpick-stock]');
+      if (pickStock) {
+        var code = pickStock.dataset.gpickStock;
+        var cl = Store.closeOf(code);
+        addPick({ type: 'stock', key: code, label: (cl && cl.name) || code });
+        renderChart(); return;
+      }
+
+      var quick = t.closest('[data-gquick]');
+      if (quick) {
+        var qc = quick.dataset.gquick;
+        var qn = Store.closeOf(qc);
+        openQuick({ code: qc, name: qn ? qn.name : '' }, null,
+          '從族群頁帶進來的。' + (qn ? qn.date + ' 收盤 ' + fmtNum(qn.price) + '，已經幫你填好。' : ''));
+        return;
+      }
+
+      var th = t.closest('.member-table thead th[data-msort]');
+      if (th) {
+        var k = th.dataset.msort;
+        if (gState.msort.key === k) {
+          gState.msort.dir = gState.msort.dir === 'asc' ? 'desc' : 'asc';
+        } else {
+          gState.msort = { key: k, dir: (k === 'ticker' || k === 'name' || k === 'mkt') ? 'asc' : 'desc' };
+        }
+        renderMembers(); return;
+      }
+
+      var row = t.closest('.rank-row');
+      if (row) {
+        var key = row.dataset.gkey;
+        gState.selected = (gState.selected === key) ? null : key;
+        if (gState.selected) {
+          var hit = Store.groupRanking().filter(function (r) { return r.key === key; });
+          if (hit.length) addPick({ type: 'group', key: key, label: groupLabel(hit[0]) });
+        }
+        renderRanking(); renderMembers(); renderChart();
+        if (gState.selected) $('memberPanel').scrollIntoView({ block: 'nearest' });
+      }
+    });
+
+    $('groupsShowAll').addEventListener('change', function () {
+      gState.showAll = $('groupsShowAll').checked;
+      renderRanking();
+    });
+    $('chartTwii').addEventListener('change', function () {
+      gState.twii = $('chartTwii').checked;
+      renderChart();
+    });
+    $('chartPlay').addEventListener('click', function () {
+      if (gState.playing) { stopPlay(); renderChart(); } else startPlay();
+    });
+    $('chartProgress').addEventListener('input', function () {
+      stopPlay();
+      gState.frame = +$('chartProgress').value;
+      renderChart();
+    });
+  }
+
+  // 漲跌用的小元件。**0 是平盤，不是漲**，所以三種狀態要分開。
+  //
+  // ⚠️ **這裡的顏色跟 app 其他地方是相反的，而且那是對的。**
+  // 既有的 .delta.up 是綠色、.delta.down 是紅色——那是這個 app 的「訊號色」
+  //（綠＝對你有利），用在「跟上一筆比」那種地方。
+  // 但這一頁顯示的是**台股的當日漲跌**，而台股看盤一律紅漲綠跌。
+  // 沿用 .delta 的話，+3.83% 會是綠的、−5.40% 會是紅的——跟他每天看的每一個
+  // 看盤軟體都相反，一眼掃排行榜就會讀反。所以這一頁自己一組 .gp-up／.gp-down。
+  //（落差那一欄維持 .signal-cell，因為那是這個 app 自己的概念，而且它是色塊、
+  //  視覺上跟這裡的文字色分得開。頁面上有一行字說明兩者的差別。）
+  function deltaSpan(v) {
+    var cls = v > 0 ? 'gp-up' : (v < 0 ? 'gp-down' : 'gp-flat');
+    return '<span class="gp-delta ' + cls + '">' + gPct(v) + '</span>';
+  }
+
+  // 帶正負號的百分比。**不要叫 fmtSigned**——上面第 48 行已經有一個
+  // fmtSigned(n, digits, unit)，而函式宣告會提升，同名的話後面這個會把前面整個蓋掉，
+  // 既有的 15 個呼叫點會全部拿到錯的輸出（而且語法檢查不會抱怨）。
+  function gPct(v) {
+    if (v === null || v === undefined || !isFinite(v)) return '—';
+    return fmtSigned(v, 2, '%');
+  }
+
+  function gapSpan(g) {
+    var cls = g <= GAP_GOOD ? 'good' : (g >= GAP_BAD ? 'bad' : 'na');
+    return '<span class="signal-cell ' + cls + '">' + gPct(g) + '</span>';
+  }
+
   // 分頁清單從 DOM 長出來（.tabs 裡的 data-tab 與 data-view），不寫死在程式裡：
   // 寫死就要記得同時改 setTab 與方向鍵那兩份清單，漏一邊就是切不過去。
   function tabButtons() {
@@ -3045,6 +3664,7 @@
     $('calcG610').value = settings().defaultCagr6_10;   // 只在載入時種一次
     $('newDate').value = Store.today();
     bind();
+    wireGroups();            // 族群頁的事件（事件委派，所以綁一次就夠）
     recalcCalculator();
     var saved = 'list';
     try { saved = localStorage.getItem('iv-tab') || 'list'; } catch (e) {}

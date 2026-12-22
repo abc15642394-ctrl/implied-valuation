@@ -505,6 +505,52 @@ def test_day_parsing():
         bh.fetch = old
 
 
+def test_twii():
+    """加權指數的每日漲跌%。**一定要跟股票的漲跌存在同一份檔案裡**，
+    不然走勢圖只能拿「今天的漲跌%」當 benchmark，會跟別條線的「區間累積漲幅」
+    並排顯示——一個是一天、一個是十天，看起來卻像同一種東西。"""
+    def payload(rows, fields=None):
+        return {"tables": [
+            {"title": "115年12月22日 價格指數(臺灣證券交易所)",
+             "fields": fields or IDX_FIELDS, "data": rows},
+            {"title": "115年12月22日 每日收盤行情(全部)",
+             "fields": ["證券代號", "收盤價", "漲跌(+/-)", "漲跌價差"],
+             "data": [["2330", "2195.00", GREEN, "50.00"]]}]}
+
+    eq("紅色（漲）是正的",
+       bh.twii_pct(payload([["發行量加權股價指數", "38,667.49", RED, "850.00", "2.16"]])), 2.16)
+    eq("綠色（跌）要變成負的",
+       bh.twii_pct(payload([["發行量加權股價指數", "38,667.49", GREEN, "850.00", "2.16"]])), -2.16)
+    eq("找不到加權指數 → None（那天就不畫 benchmark，不要瞎掰）",
+       bh.twii_pct(payload([["半導體類指數", "1000", RED, "1", "1.0"]])), None)
+    eq("漲跌% 解不出來 → None",
+       bh.twii_pct(payload([["發行量加權股價指數", "38,667.49", RED, "--", "--"]])), None)
+    eq("沒有價格指數表 → None",
+       bh.twii_pct({"tables": [{"title": "每日收盤行情", "fields": [], "data": []}]}), None)
+    eq_call("少了正負號欄 → None（寧可不畫，也不要把跌畫成漲）",
+            lambda: bh.twii_pct(payload(
+                [["發行量加權股價指數", "38,667.49", "850.00", "2.16"]],
+                ["指數", "收盤指數", "漲跌點數", "漲跌百分比(%)"])), None)
+
+    # twse_day 要把它併進回傳值，鍵是 _TWII
+    import datetime
+    old = bh.fetch
+    try:
+        bh.fetch = lambda url: payload(
+            [["發行量加權股價指數", "38,667.49", GREEN, "850.00", "2.16"]])
+        got = call_ok("twse_day 解得開", lambda: bh.twse_day(datetime.date(2026, 12, 22))) or {}
+        eq("加權指數併進來了", got.get(bh.TWII_KEY), -2.16)
+        eq("股票的漲跌還在", got.get("2330"), round(-50.0 / 2245.0 * 100, 2))
+        # 抓不到加權指數時，股票的部分仍然要照收
+        bh.fetch = lambda url: payload([["半導體類指數", "1000", RED, "1", "1.0"]])
+        got2 = call_ok("沒有加權指數時仍然解得開",
+                       lambda: bh.twse_day(datetime.date(2026, 12, 22))) or {}
+        eq("那天就沒有 _TWII 這個鍵", bh.TWII_KEY in got2, False)
+        eq("但股票照收", got2.get("2330"), round(-50.0 / 2245.0 * 100, 2))
+    finally:
+        bh.fetch = old
+
+
 def test_one_day_needs_both_markets():
     """同一天一定要兩個市場都有。只有一邊有就整天跳過——不然同一個族群裡的
     上市成員比的是 A 日、上櫃成員比的是 B 日，平均出來的數字沒有意義。
@@ -550,6 +596,7 @@ def run():
     test_pct_of()
     test_merge_and_trim()
     test_day_parsing()
+    test_twii()
     test_one_day_needs_both_markets()
 
     print("通過 %d 項" % passed)
