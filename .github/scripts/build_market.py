@@ -27,6 +27,7 @@ PRICES = "docs/prices.json"
 # 上市的收盤行情（含本益比）。跟 build_prices.py 用同一個端點，理由見那邊的註解。
 URL_TWSE_MI = ("https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX"
                "?type=ALLBUT0999&response=json")
+URL_TPEX_QUOTES = ("https://www.tpex.org.tw/openapi/v1/tpex_mainboard_quotes")
 URL_TPEX_PE = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_peratio_analysis"
 URL_TWSE_REV = "https://openapi.twse.com.tw/v1/opendata/t187ap05_L"
 URL_TPEX_REV = "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap05_O"
@@ -39,6 +40,7 @@ URL_TPEX_EPS = "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap06_O_ci"
 MIN_ROWS = {
     "twse_mi": 950,    # 實測 1406
     "tpex_pe": 600,    # 實測 899
+    "tpex_quotes": 600,  # 實測 1030（上櫃收盤報價，eps4q 要用它的收盤價）
     "twse_rev": 700,   # 實測 1090
     "tpex_rev": 600,   # 實測 900
     "twse_ind": 700,   # 實測 1101
@@ -115,8 +117,33 @@ def build_industry_map(ind_rows, rev_rows, code_key, ind_key, rev_code_key, rev_
     return {k: max(v.items(), key=lambda kv: kv[1])[0] for k, v in out.items()}
 
 
-def build_market(prices, twse_mi, tpex_pe, twse_rev, tpex_rev, twse_ind, tpex_ind):
-    """純轉換，不碰網路。回 {代號: {pe, eps4q, revYoY, ind, mkt}}。"""
+def roc_to_iso(v):
+    """1151222 → 2026-12-22；20261222 也吃。看不懂就回 None。"""
+    t = str(v or "").strip()
+    if len(t) == 7 and t.isdigit():
+        return "%04d-%s-%s" % (int(t[:3]) + 1911, t[3:5], t[5:])
+    if len(t) == 8 and t.isdigit():
+        return "%s-%s-%s" % (t[:4], t[4:6], t[6:])
+    return None
+
+
+def build_market(prices, twse_mi, tpex_pe, tpex_quotes,
+                 twse_rev, tpex_rev, twse_ind, tpex_ind):
+    """純轉換，不碰網路。回 {"asOf": {...}, "stocks": {代號: {...}}}。
+
+    ## ⚠️ eps4q 的收盤價一定要跟本益比**同一天**
+
+    `eps4q = 收盤價 ÷ 本益比`。第一版的收盤價取自 `prices.json`、本益比取自
+    MI_INDEX，兩者**可以是不同天**——實測 2026-12-22 就差了一天：
+    prices.json 的 2330 是 12-21 的 2195，MI_INDEX 的本益比 21.83 對應 12-22 的 2145。
+    算出來 100.55，正確值是 98.26，**誤差 2.3%，而且大漲大跌日會更大**。
+    這個數字是用來決定「要不要跑 DCF」的，錯了會把人帶往錯的方向。
+
+    所以改成：收盤價一律取自**給出本益比的那一次回應**——
+      上市：MI_INDEX 同一列的「收盤價」
+      上櫃：tpex_mainboard_quotes 的 Close，而且**要求它的 Date 跟本益比那筆一致**
+    對不上就兩個都不給（寧可空白，不要給錯的數字）。
+    """
     idx, rows = mi_table(twse_mi, "每日收盤行情")
     for need in ("證券代號", "本益比"):
         if need not in idx:
@@ -125,15 +152,34 @@ def build_market(prices, twse_mi, tpex_pe, twse_rev, tpex_rev, twse_ind, tpex_in
         raise SystemExit("MI_INDEX 只回了 %d 列，低於下限 %d，中止不寫檔"
                          % (len(rows), MIN_ROWS["twse_mi"]))
 
-    pe = {}
+    # (本益比, 同一次回應裡的收盤價) 成對，絕不跨來源配
+    pair = {}
     for r in rows:
         c = str(r[idx["證券代號"]]).strip()
         if c:
-            pe[c] = num_or_none(r[idx["本益比"]])
-    for r in tpex_pe:
+            pair[c] = (num_or_none(r[idx["本益比"]]), num_or_none(r[idx["收盤價"]]))
+
+    # 上櫃：本益比與收盤價在兩支 API，**用 Date 對齊**，對不上就不給
+    q_close, q_date = {}, {}
+    for r in tpex_quotes:
         c = str(r.get("SecuritiesCompanyCode", "")).strip()
         if c:
-            pe[c] = num_or_none(r.get("PriceEarningRatio"))
+            q_close[c] = num_or_none(r.get("Close"))
+            q_date[c] = str(r.get("Date", "")).strip()
+    mismatched = 0
+    for r in tpex_pe:
+        c = str(r.get("SecuritiesCompanyCode", "")).strip()
+        if not c:
+            continue
+        p = num_or_none(r.get("PriceEarningRatio"))
+        d = str(r.get("Date", "")).strip()
+        if c in q_date and d and q_date[c] != d:
+            mismatched += 1
+            pair[c] = (None, q_close.get(c))
+            continue
+        pair[c] = (p, q_close.get(c))
+    if mismatched:
+        print("上櫃有 %d 檔的本益比與收盤價日期對不上，那幾檔的本益比留白" % mismatched)
 
     rev = {}
     for rows_, ck, vk in ((twse_rev, "公司代號", "營業收入-去年同月增減(%)"),
@@ -166,19 +212,27 @@ def build_market(prices, twse_mi, tpex_pe, twse_rev, tpex_rev, twse_ind, tpex_in
             ind[c] = tpex_name.get(str(r.get("SecuritiesIndustryCode", "")).strip())
             mkt[c] = "上櫃"
 
-    market = {}
-    for code, row in prices.items():
-        close = row[1]
-        p = pe.get(code)
-        market[code] = {
+    # 只收當天名錄（prices.json）裡有的代號——app 的名稱、現價都靠它，
+    # 不在名錄裡的代號畫面上顯示不出來。所以「有本益比的檔數」會比
+    # API 給的總數少一些（實測 1525 vs 1555），那是這個取捨造成的，不是漏抓。
+    stocks = {}
+    for code in prices:
+        p, close = pair.get(code, (None, None))
+        stocks[code] = {
             "pe": p,
+            "close": close,
             # 近四季 EPS。**p 為 None 時不可以相除**（ETF 與虧損公司，見 num_or_none）。
-            "eps4q": round(close / p, 2) if (p and close > 0) else None,
+            # close 一定是跟 p 同一次回應來的，見本函式的說明。
+            "eps4q": round(close / p, 2) if (p and close and close > 0) else None,
             "revYoY": rev.get(code),
             "ind": ind.get(code),
             "mkt": mkt.get(code),
         }
-    return market
+    as_of = {"上市": roc_to_iso(twse_mi.get("date") if isinstance(twse_mi, dict) else None)}
+    tp_dates = sorted({str(r.get("Date", "")).strip() for r in tpex_pe
+                       if str(r.get("Date", "")).strip()})
+    as_of["上櫃"] = roc_to_iso(tp_dates[-1]) if tp_dates else None
+    return {"asOf": as_of, "stocks": stocks}
 
 
 def build_indices(twse_mi):
@@ -281,6 +335,7 @@ def main():
     twse_mi = fetch(URL_TWSE_MI)
     sources = {
         "tpex_pe": fetch(URL_TPEX_PE),
+        "tpex_quotes": fetch(URL_TPEX_QUOTES),
         "twse_rev": fetch(URL_TWSE_REV),
         "tpex_rev": fetch(URL_TPEX_REV),
         "twse_ind": fetch(URL_TWSE_IND),
@@ -295,13 +350,13 @@ def main():
                              % (name, len(rows) if isinstance(rows, list) else "非陣列", floor))
         print("%s: %d 筆" % (name, len(rows)))
 
-    market = build_market(prices, twse_mi, sources["tpex_pe"],
+    market = build_market(prices, twse_mi, sources["tpex_pe"], sources["tpex_quotes"],
                           sources["twse_rev"], sources["tpex_rev"],
                           sources["twse_ind"], sources["tpex_ind"])
-    prev = read_json(OUT_MARKET)
-    if isinstance(prev, dict) and prev and len(market) < len(prev) * SHRINK_TOLERANCE:
+    prev = (read_json(OUT_MARKET) or {}).get("stocks")
+    if isinstance(prev, dict) and prev and len(market["stocks"]) < len(prev) * SHRINK_TOLERANCE:
         raise SystemExit("market 只剩 %d 檔，上一版是 %d 檔，視為異常，中止不寫檔"
-                         % (len(market), len(prev)))
+                         % (len(market["stocks"]), len(prev)))
 
     indices = build_indices(twse_mi)
     date = sorted({v[2] for v in prices.values()})[-1]
@@ -317,11 +372,12 @@ def main():
         with open(path, "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
-    withpe = sum(1 for v in market.values() if v["pe"])
-    withind = sum(1 for v in market.values() if v["ind"])
-    withrev = sum(1 for v in market.values() if v["revYoY"] is not None)
-    print("寫出 %s：%d 檔（有本益比 %d、有產業 %d、有月營收年增 %d）"
-          % (OUT_MARKET, len(market), withpe, withind, withrev))
+    st = market["stocks"]
+    withpe = sum(1 for v in st.values() if v["pe"])
+    withind = sum(1 for v in st.values() if v["ind"])
+    withrev = sum(1 for v in st.values() if v["revYoY"] is not None)
+    print("寫出 %s：%d 檔（有本益比 %d、有產業 %d、有月營收年增 %d），基準日 %s"
+          % (OUT_MARKET, len(st), withpe, withind, withrev, market["asOf"]))
     print("寫出 %s：加權指數 %s、類指數 %d 檔"
           % (OUT_INDICES, indices["twii"]["chgPct"], len(indices["sectors"])))
     print("寫出 %s：%d 檔、這次新增 %d 筆季 EPS" % (OUT_EPS, len(eps), added))

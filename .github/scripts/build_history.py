@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""把近三個月的**每日漲跌幅**存成 docs/history.json。
+
+    python3 .github/scripts/build_history.py --backfill 90   # 一次性回補
+    python3 .github/scripts/build_history.py                 # 每日追加一天
+
+## 為什麼存漲跌幅而不是收盤價
+
+走勢圖要畫的是「這段期間誰漲得多」，而**拿頭尾收盤價相除是錯的**：
+除權息日股價會跳空下跌，但那不是真的跌，而台股 7–9 月是除權息旺季。
+
+官方的「漲跌價差」是以**除權息參考價**為基準算的，所以：
+
+    當日漲跌%   = 漲跌 ÷ (收盤 − 漲跌)
+    區間相對漲幅 = Π(1 + 當日漲跌%) − 1
+
+把每日漲跌串起來，結果自動等於還原股價的報酬，不必另外抓除權息資料。
+實測驗證：12-22 的漲跌價差推回的前收 = 2195.00／23.95／3830.00，
+跟 12-21 的實際收盤一字不差。
+
+## 為什麼不從 prices.json 追加
+
+`prices.json` 只有收盤價，沒有漲跌價差。多一次請求換掉一個靜默的錯誤，划算。
+`prices.json` 的格式維持不動（既有的 app 與五套測試都靠它）。
+
+## 兩個市場一定要同一天
+
+這一支只收「兩邊都有資料」的日期。上市與上櫃各自公布，某一天只有一邊有資料時
+就整天跳過——不然同一個族群裡的上市成員比的是 A 日、上櫃成員比的是 B 日，
+平均出來的數字沒有意義。
+"""
+import argparse, datetime, json, re, sys, time, urllib.request
+
+OUT = "docs/history.json"
+# 走勢圖要畫三個月 ＝ 約 60 個交易日。上限訂 70 是留一點餘裕，
+# 同時擋住檔案無限長大——實測 60 天 × 2361 檔約 500KB，手機要下載的就是這個。
+KEEP_DAYS = 70
+MIN_ROWS = {"TWSE": 900, "TPEx": 600}
+SLEEP = 1.5          # 打官方站之間的間隔，回補時會打一百多次
+
+
+def fetch(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "implied-valuation-bot"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def to_float(v):
+    try:
+        return float(str(v).strip().replace(",", ""))
+    except (TypeError, ValueError):
+        return None
+
+
+def pct_of(close, change):
+    """當日漲跌%。用官方的漲跌價差回推前收，所以除權息日自然是對的。"""
+    if close is None or change is None:
+        return None
+    prev = close - change
+    if prev <= 0:
+        return None
+    return round(change / prev * 100, 2)
+
+
+def twse_day(day):
+    """上市某一天的 {代號: 漲跌%}。那一天沒有資料回 None。"""
+    url = ("https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX"
+           "?date=%s&type=ALLBUT0999&response=json" % day.strftime("%Y%m%d"))
+    payload = fetch(url)
+    tables = payload.get("tables") if isinstance(payload, dict) else None
+    hit = [t for t in (tables or []) if "每日收盤行情" in str(t.get("title", ""))]
+    if not hit or not hit[0].get("data"):
+        return None
+    t = hit[0]
+    idx = {f: i for i, f in enumerate(t.get("fields") or [])}
+    for need in ("證券代號", "收盤價", "漲跌價差", "漲跌(+/-)"):
+        if need not in idx:
+            raise SystemExit("上市 %s 的收盤行情表少了「%s」欄，中止" % (day, need))
+    out = {}
+    for r in t["data"]:
+        code = str(r[idx["證券代號"]]).strip()
+        close = to_float(r[idx["收盤價"]])
+        chg = to_float(r[idx["漲跌價差"]])
+        if chg is not None:
+            # 漲跌價差那一欄沒有正負號，正負在「漲跌(+/-)」那一欄的 HTML 裡
+            sign = str(r[idx["漲跌(+/-)"]])
+            if "green" in sign or "-" in sign:
+                chg = -abs(chg)
+        p = pct_of(close, chg)
+        if code and p is not None:
+            out[code] = p
+    return out or None
+
+
+def tpex_day(day):
+    """上櫃某一天的 {代號: 漲跌%}。那一天沒有資料回 None。"""
+    url = ("https://www.tpex.org.tw/www/zh-tw/afterTrading/otc"
+           "?date=%s&type=EW&response=json" % day.strftime("%Y/%m/%d"))
+    payload = fetch(url)
+    tables = payload.get("tables") if isinstance(payload, dict) else None
+    if not tables or not tables[0].get("data"):
+        return None
+    t = tables[0]
+    # 上櫃的欄名帶著全形空白與 <br>，所以用「去空白之後比對」而不是硬比
+    idx = {}
+    for i, f in enumerate(t.get("fields") or []):
+        idx[re.sub(r"\s|<br>", "", str(f))] = i
+    for need in ("代號", "收盤", "漲跌"):
+        if need not in idx:
+            raise SystemExit("上櫃 %s 的收盤表少了「%s」欄，中止" % (day, need))
+    out = {}
+    for r in t["data"]:
+        code = str(r[idx["代號"]]).strip()
+        p = pct_of(to_float(r[idx["收盤"]]), to_float(r[idx["漲跌"]]))
+        if code and p is not None:
+            out[code] = p
+    return out or None
+
+
+def one_day(day, verbose=True):
+    """兩個市場都有資料才算數，回 (日期字串, {代號: 漲跌%})；否則 None。"""
+    tw = twse_day(day)
+    if tw is None:
+        return None
+    time.sleep(SLEEP)
+    tp = tpex_day(day)
+    if tp is None:
+        return None
+    if len(tw) < MIN_ROWS["TWSE"] or len(tp) < MIN_ROWS["TPEx"]:
+        # 半天交易或資料殘缺。**跳過整天，不要只寫一半**——那會讓那一天的
+        # 族群平均少掉一個市場的成員，而且是安靜的。
+        if verbose:
+            print("  %s 筆數異常（上市 %d／上櫃 %d），整天跳過" % (day, len(tw), len(tp)))
+        return None
+    merged = dict(tw)
+    merged.update(tp)
+    return day.isoformat(), merged
+
+
+def merge_into(hist, date, pct):
+    """把一天併進 history。dates 保持由舊到新排序，每一檔的陣列長度一致。"""
+    dates = list(hist.get("dates") or [])
+    px = dict(hist.get("pct") or {})
+    if date in dates:
+        i = dates.index(date)
+    else:
+        dates.append(date)
+        dates.sort()
+        i = dates.index(date)
+        for code in px:
+            px[code] = px[code][:i] + [None] + px[code][i:]
+    for code in set(px) | set(pct):
+        row = px.get(code)
+        if row is None:
+            row = [None] * len(dates)
+        while len(row) < len(dates):
+            row.append(None)
+        row[i] = pct.get(code)
+        px[code] = row
+    return {"dates": dates, "pct": px}
+
+
+def trim(hist, keep):
+    dates = hist.get("dates") or []
+    if len(dates) <= keep:
+        return hist
+    cut = len(dates) - keep
+    return {"dates": dates[cut:],
+            "pct": {c: v[cut:] for c, v in (hist.get("pct") or {}).items()}}
+
+
+def read_json(path, fallback=None):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return fallback
+
+
+def write(hist):
+    with open(OUT, "w", encoding="utf-8") as f:
+        json.dump(hist, f, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    import os
+    print("寫出 %s：%d 個交易日 × %d 檔，%.0f KB"
+          % (OUT, len(hist["dates"]), len(hist["pct"]), os.path.getsize(OUT) / 1024))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--backfill", type=int, default=0,
+                    help="要回補幾個交易日（一次性，在本機跑）")
+    args = ap.parse_args()
+
+    hist = read_json(OUT, {"dates": [], "pct": {}})
+    have = set(hist.get("dates") or [])
+
+    if args.backfill:
+        day = datetime.date.today()
+        got = 0
+        tried = 0
+        while got < args.backfill and tried < args.backfill * 3:
+            tried += 1
+            if day.weekday() < 5 and day.isoformat() not in have:
+                res = one_day(day)
+                if res:
+                    hist = merge_into(hist, res[0], res[1])
+                    got += 1
+                    print("  %s 收進 %d 檔（第 %d/%d 天）"
+                          % (res[0], len(res[1]), got, args.backfill))
+                time.sleep(SLEEP)
+            day -= datetime.timedelta(days=1)
+        if got == 0:
+            raise SystemExit("一天都沒抓到，中止不寫檔")
+        write(trim(hist, KEEP_DAYS))
+        return
+
+    # 每日：從今天往回找「兩個市場都有、而且還沒收過」的第一天
+    day = datetime.date.today()
+    for _ in range(10):
+        if day.weekday() < 5 and day.isoformat() not in have:
+            res = one_day(day)
+            if res:
+                hist = merge_into(hist, res[0], res[1])
+                print("  追加 %s：%d 檔" % (res[0], len(res[1])))
+                write(trim(hist, KEEP_DAYS))
+                return
+            time.sleep(SLEEP)
+        day -= datetime.timedelta(days=1)
+    print("最近 10 天都沒有新的交易日可以追加，什麼都不做。")
+
+
+if __name__ == "__main__":
+    main()
