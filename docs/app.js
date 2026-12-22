@@ -2481,8 +2481,21 @@
 
   // 手寫 inline SVG，沿用 trendSvg() 那一套。**不引入任何外部函式庫**
   //（這個專案沒有建置步驟，docs/ 底下零依賴）。
+  // 手機要用直向一點的比例。SVG 靠 viewBox 等比縮放，所以 680×300 在 343px 寬的
+  // 螢幕上只剩 151px 高、字約 4.5px——沒有裁切（所以溢出檢查抓不到），但看不清楚。
+  // 400×330 在同一支手機上是 283px 高、字約 7.7px。
+  // 其餘的偏移量（格線、刻度、標籤間距、浮水印）都是 user unit，會跟著一起放大，
+  // 所以只要換這一行就好。
+  function narrowChart() {
+    return typeof window.matchMedia === 'function'
+      && window.matchMedia('(max-width: 699px)').matches;
+  }
+
   function chartSvg(d, from, to, frame, picks, series) {
-    var W = 680, H = 300, L = 56, Rt = 108, T = 20, B = 38;
+    var narrow = narrowChart();
+    var W = narrow ? 400 : 680, H = narrow ? 330 : 300;
+    var L = narrow ? 34 : 56, Rt = narrow ? 96 : 108;
+    var T = narrow ? 14 : 20, B = narrow ? 30 : 38;
     var plotW = W - L - Rt, plotH = H - T - B;
     var days = frame + 1;
     if (days < 1 || !picks.length) {
@@ -2598,7 +2611,10 @@
 
     // 標籤隨排名上下換位（照影片），而且不重疊：由高到低排，間距不足就往下推
     labels.sort(function (a, b) { return a.y - b.y; });
-    var minGap = 17, prev = -999;
+    // **minGap 要蓋住兩行，不是一行。** 每個標籤下面 13 單位處還有數值那一行
+    // （`l.ly + 13`），所以間距只留 17 的話，線一靠近，下一個名稱就會壓在
+    // 上一個的數值上。26 ＝ 13（兩行的間距）＋ 13（數值那一行的高度）。
+    var minGap = 26, prev = -999;
     labels.forEach(function (l) {
       l.ly = Math.max(l.y, prev + minGap);
       prev = l.ly;
@@ -2669,7 +2685,18 @@
     gState.frame = null;
   }
 
+  // 只在**跨越斷點**時重畫，不是每一個 resize 像素都重畫。
+  // 不加這個的話，轉成橫向或在桌機拉窄視窗，圖會卡在上一次的比例。
+  function wireChartBreakpoint() {
+    if (typeof window.matchMedia !== 'function') return;
+    var mq = window.matchMedia('(max-width: 699px)');
+    var onChange = function () { if (activeTab === 'groups' && gState.loaded) renderChart(); };
+    if (mq.addEventListener) mq.addEventListener('change', onChange);
+    else if (mq.addListener) mq.addListener(onChange);   // Safari 13 以前
+  }
+
   function wireGroups() {
+    wireChartBreakpoint();
     $('viewGroups').addEventListener('click', function (ev) {
       var t = ev.target;
 

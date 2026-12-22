@@ -497,6 +497,29 @@ function testGroupsPageWiring() {
     '跌變成紅色了');
   ok('頁面上有說明兩套顏色並存', /紅漲綠跌/.test(html));
 
+  // 走勢圖在手機上要換比例。SVG 靠 viewBox 等比縮放，所以寬度變窄不會裁切
+  // ——**版面的溢出檢查抓不到這種「沒壞但看不清楚」**，只能把它釘在測試裡。
+  ok('chartSvg 的幾何會看斷點', /var narrow = narrowChart\(\);/.test(gBlock));
+  ok('窄的時候比較高（H 變大）', /narrow \? 330 : 300/.test(gBlock),
+    '手機上 680×300 只剩 151px 高、字 4.5px');
+  ok('窄的時候比較窄（W 變小）', /narrow \? 400 : 680/.test(gBlock));
+  // **要驗的是「有被呼叫」，不是「有被定義」**——只比對名字的話，
+  // 把 wireGroups() 裡那一行拿掉，斷言仍然會因為函式定義而通過（空心斷言）。
+  ok('斷點監聽有定義', /function wireChartBreakpoint\(\)/.test(gBlock)
+    && /addEventListener/.test(gBlock));
+  ok('斷點監聽真的被 wireGroups 呼叫',
+    /function wireGroups\(\)\s*\{\s*wireChartBreakpoint\(\);/.test(gBlock),
+    '不呼叫的話轉橫向會卡在上一次的比例');
+  ok('舊 Safari 的 addListener 有留退路', /mq\.addListener/.test(gBlock));
+
+  // 標籤的間距要蓋住兩行（名稱＋數值），不是一行。
+  ok('標籤的 minGap 蓋得住兩行', /var minGap = 26/.test(gBlock),
+    '每個標籤下面 13 單位還有數值那一行，間距 < 26 就會疊字');
+  // CSS 的斷點必須跟 app.js 的一致，否則窄的幾何會配到寬的字級。
+  ok('CSS 與 JS 用同一個斷點 699px',
+    /max-width:\s*699px/.test(css) && /max-width:\s*699px/.test(gBlock),
+    'CSS 與 app.js 的斷點對不上');
+
   // 族群頁要把篩選列與筆數列藏起來（它們在這一頁一個都不作用）。
   // **display: flex 會蓋掉 [hidden] 的 display: none**（UA 規則特異性比 class 低），
   // 所以光設 .hidden = true 沒有用，CSS 那一條缺了就等於沒藏。

@@ -20,14 +20,14 @@
   build 26（通知端到端通了之後逐字檢查三輪，找到 22 件並全部修掉）、
   **build 27（第七包：族群排行榜。四個分頁、五個新資料檔、兩套新測試）**。
 - **網址**：https://abc15642394-ctrl.github.io/implied-valuation/（public repo，Pages 根目錄 `docs/`）
-- **技術**：無建置流程的 vanilla JS，三個 IIFE 依序載入：`valuation.js`（兩段式 DCF，100 行、從未改過）→ `store.js`（localStorage，資料 key `iv-calc-v1`，`schemaVersion: 2`；**1566 行**）→ `app.js`（UI，**3687 行**）。
-  `app.css` 2113 行、`index.html` 666 行、`sw.js` 181 行。
+- **技術**：無建置流程的 vanilla JS，三個 IIFE 依序載入：`valuation.js`（兩段式 DCF，100 行、從未改過）→ `store.js`（localStorage，資料 key `iv-calc-v1`，`schemaVersion: 2`；**1566 行**）→ `app.js`（UI，**3714 行**）。
+  `app.css` 2124 行、`index.html` 666 行、`sw.js` 181 行。
   另有 `.github/scripts/`：`build_prices.py`（抓收盤）、`build_market.py`（423 行，
   本益比／EPS／月營收／產業別／類股指數）、`build_history.py`（274 行，每日漲跌幅）、
   `notify.mjs`（發通知），以及**六套測試**：
-  `test_notify.mjs`（293 項）／`test_market.py`（133 項）／`test_store.mjs`（118 項）／
+  `test_notify.mjs`（293 項）／`test_market.py`（133 項）／`test_store.mjs`（126 項）／
   `test_groups.mjs`（101 項）／`test_match.mjs`（78 項）／`test_prices.py`（78 項）。
-  合計 **801 項**，每一條都做過突變測試。
+  合計 **809 項**，每一條都做過突變測試。
   唯一的執行期依賴是 `web-push@3.6.7`，只有 Actions 的通知腳本用到。
 - **四個分頁**：追蹤清單／隱含總表／AI insight／**族群**（build 27 新增）。
 - **`docs/` 底下的資料檔**（全部由 Actions 每個交易日重建）：
@@ -266,8 +266,8 @@ gist 的內容是檔案，壞成什麼樣都有可能。修法是只在它是數
 第三輪就是讀那五個的 diff 才抓到的。檔案清單是從 commit `6db2ab0` 核對的。）
 
 **測試（build 23 起逐包累積，目前六套）**：`test_notify.mjs` 293 項、
-`test_market.py` 133 項、`test_store.mjs` 118 項、`test_groups.mjs` 101 項、
-`test_match.mjs` 78 項、`test_prices.py` 78 項，合計 **801 項**。
+`test_market.py` 133 項、`test_store.mjs` 126 項、`test_groups.mjs` 101 項、
+`test_match.mjs` 78 項、`test_prices.py` 78 項，合計 **809 項**。
 （build 26 時是四套 500 項；第 7 包新增 `test_market.py` 與 `test_groups.mjs`，
 並擴充了 `test_store.mjs` 與 `test_match.mjs`。）
 都不裝東西、不碰網路、不需要 secret，workflow 最後一步會跑。
@@ -571,7 +571,7 @@ python3 .github/scripts/test_prices.py   #  51 項（build 26 新增）
   本包新增：`build_market.py`（423 行）、`build_history.py`（274 行）、
   `test_market.py`（133 項）、`test_groups.mjs`（101 項）、
   `docs/groups.json`（21 條主題族群草稿、73 檔），以及族群分頁
-  （`app.js` ＋450 行、`app.css` ＋290 行）。測試從 500 項擴到 **801 項**。
+  （`app.js` ＋477 行、`app.css` ＋301 行）。測試從 500 項擴到 **809 項**。
   **實機驗證抓到三件程式與測試都不會抱怨的事**：漲跌顏色是西方慣例（台股要紅漲綠跌）、
   `.filters` 藏不起來（`display: flex` 蓋掉 `[hidden]`，這個專案第八次踩）、
   排名模式第 1 名畫在最下面。另外在寫的時候攔到一個隱形炸彈：新函式 `fmtSigned(v)`

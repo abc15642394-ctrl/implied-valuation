@@ -2111,3 +2111,14 @@ button.nudge {
   .seg-btn { flex: 1 1 auto; text-align: center; }
   .trend-svg .gp-watermark { font-size: 34px; }
 }
+
+/* 手機上走勢圖換成 400×330 的 viewBox（見 app.js 的 narrowChart）。
+   **斷點必須跟 app.js 的 699px 一致**——兩邊對不上的話，會出現
+   「用了窄的幾何卻配了寬的字級」這種只有肉眼看得出來的錯位。 */
+@media (max-width: 699px) {
+  .trend-svg .tick-y,
+  .trend-svg .tick-x { font-size: 12px; }
+  .trend-svg .gp-label { font-size: 13px; }
+  .trend-svg .gp-label-val { font-size: 12px; }
+  .trend-svg .gp-watermark { font-size: 40px; }
+}
