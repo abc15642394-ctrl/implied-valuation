@@ -235,6 +235,37 @@ def build_market(prices, twse_mi, tpex_pe, tpex_quotes,
     return {"asOf": as_of, "stocks": stocks}
 
 
+def sector_of(industries, sectors):
+    """上市產業別 → 官方類股指數 的對照表。
+
+    兩邊的命名規則不同（「半導體業」vs「半導體類指數」），所以用「去掉
+    『類指數』『工業』『業』『類』之後比對」來配。**在建檔時就配好並守門**，
+    不要讓頁面每次自己 munging 字串——那種東西會在命名微調時靜默配錯。
+
+    實測 2026-12-22：33 類上市產業配到 32 類。配不到的只有「存託憑證」
+    （它本來就沒有類指數）。而沒被配到的 5 檔類指數都是合成指數
+    （化學生技醫療、塑膠化工、機電、水泥窯製、電子工業），不對應單一產業。
+
+    **上櫃完全沒有官方類指數**（試過四個端點都回 HTML），所以上櫃的產業
+    在頁面上那一格要標「—」，絕不拿自己算的等權數字冒充官方。
+    """
+    def norm(x):
+        return (x.replace("類指數", "").replace("工業", "")
+                 .replace("業", "").replace("類", ""))
+    by_norm = {}
+    for name in sectors:
+        by_norm.setdefault(norm(name), name)
+    out = {}
+    for ind in industries:
+        hit = by_norm.get(norm(ind))
+        if hit:
+            out[ind] = hit
+    if len(out) < 30:
+        raise SystemExit("產業別只配到 %d 檔類指數（實測應有 32 檔），"
+                         "命名規則可能變了，中止不寫檔" % len(out))
+    return out
+
+
 def build_indices(twse_mi):
     """官方類股指數與加權指數。**只有上市有**——上櫃找不到公開的類指數 API
     （試過四個端點都回 HTML），所以上櫃的產業在頁面上那一格要標「—」，
@@ -359,6 +390,10 @@ def main():
                          % (len(market["stocks"]), len(prev)))
 
     indices = build_indices(twse_mi)
+    listed_inds = sorted({v["ind"] for v in market["stocks"].values()
+                          if v["ind"] and v["mkt"] == "上市"})
+    indices["sectorOf"] = sector_of(listed_inds,
+                                    [x["name"] for x in indices["sectors"]])
     date = sorted({v[2] for v in prices.values()})[-1]
     age = (datetime.date.today() - datetime.date.fromisoformat(date)).days
     if age > MAX_STALE_DAYS:
@@ -378,8 +413,9 @@ def main():
     withrev = sum(1 for v in st.values() if v["revYoY"] is not None)
     print("寫出 %s：%d 檔（有本益比 %d、有產業 %d、有月營收年增 %d），基準日 %s"
           % (OUT_MARKET, len(st), withpe, withind, withrev, market["asOf"]))
-    print("寫出 %s：加權指數 %s、類指數 %d 檔"
-          % (OUT_INDICES, indices["twii"]["chgPct"], len(indices["sectors"])))
+    print("寫出 %s：加權指數 %s、類指數 %d 檔、產業對照 %d 筆"
+          % (OUT_INDICES, indices["twii"]["chgPct"], len(indices["sectors"]),
+             len(indices["sectorOf"])))
     print("寫出 %s：%d 檔、這次新增 %d 筆季 EPS" % (OUT_EPS, len(eps), added))
 
 

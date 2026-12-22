@@ -917,8 +917,11 @@
   // ---- 昨收（prices.json）----
   //
   // 由 GitHub Actions 每個交易日產生，格式 {"代號": ["名稱", 收盤價, "西元日期"]}。
-  // 兩個交易所的日期不一樣：TWSE 的 OpenAPI 結構上落後一個交易日（實測收盤後 9 小時
-  // 仍是前一天），TPEx 是當天。所以不能只講一個「昨收日期」。
+  // 兩個交易所的日期**曾經**不一樣，但那是端點造成的，不是交易所的發布時程：
+  // 舊的 TWSE OpenAPI（STOCK_DAY_ALL）是隔夜批次，所以落後一個交易日；
+  // 2026-12-23 換成網站端點 MI_INDEX 之後，兩邊收盤後當天就都有了。
+  // 這裡仍然收集「一組日期」而不是單一日期——換端點前產生的檔案還在用戶的
+  // 快取裡，而且哪天某一邊真的延遲了，誠實顯示兩個日期也比假裝只有一個好。
   //
   // **抓不到就當沒有這個功能**：離線、檔案還沒產生、404 都一樣。這是加分項不是相依項，
   // 任何失敗都不准影響既有功能。
@@ -1242,6 +1245,213 @@
     });
   }
 
+  // ---- 族群頁的資料（全部懶載入）----
+  //
+  // 五個檔案都由 GitHub Actions 產生：
+  //   market.json      {asOf:{上市,上櫃}, stocks:{代號:{pe, close, eps4q, revYoY, ind, mkt}}}
+  //   history.json     {dates:[...60 個交易日...], pct:{代號:[每日漲跌%...]}}
+  //   indices.json     {date, twii, sectors:[37 檔類指數], sectorOf:{產業別:類指數}}
+  //   groups.json      {schemaVersion, groups:[{id, parent, name, members, note}]}
+  //   eps-history.json {代號:{"115Q3": 累計EPS}}
+  //
+  // **切到族群頁才抓**：history.json 有 783KB，主 app 的開啟速度與手機的
+  // 流量都不該為一個「想看才開」的頁面付代價。
+  //
+  // **抓不到就當沒有這個功能**，跟 prices.json 同一個原則：這是加分項不是相依項。
+  // 但這一頁沒有資料就沒有內容，所以四個核心檔（market／history／indices／groups）
+  // 缺任何一個就整頁顯示「資料還沒產生」，不要半套渲染。
+  // eps-history 是例外：它要累積四季才有意義，缺了只是少一欄。
+  var gdata = null;
+  var gdataPromise = null;
+
+  function getJson(name) {
+    return fetch(name, { cache: 'no-cache' })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .catch(function () { return null; });
+  }
+
+  function loadGroupData() {
+    if (gdataPromise) return gdataPromise;
+    gdataPromise = Promise.all([
+      getJson('market.json'), getJson('history.json'), getJson('indices.json'),
+      getJson('groups.json'), getJson('eps-history.json')
+    ]).then(function (a) {
+      var m = a[0], h = a[1], ix = a[2], g = a[3], eh = a[4];
+      var okM = m && m.stocks && typeof m.stocks === 'object';
+      var okH = h && Array.isArray(h.dates) && h.dates.length && h.pct;
+      var okI = ix && ix.twii && Array.isArray(ix.sectors);
+      var okG = g && Array.isArray(g.groups);
+      if (!okM || !okH || !okI || !okG) { gdata = null; return null; }
+      gdata = {
+        stocks: m.stocks, asOf: m.asOf || {},
+        dates: h.dates, pct: h.pct,
+        twii: ix.twii, sectors: ix.sectors, sectorOf: ix.sectorOf || {},
+        groups: g.groups,
+        eps: (eh && typeof eh === 'object' && !Array.isArray(eh)) ? eh : {}
+      };
+      return gdata;
+    }).catch(function () { gdata = null; return null; });
+    return gdataPromise;
+  }
+
+  function hasGroupData() { return !!gdata; }
+  function groupData() { return gdata; }
+
+  function marketOf(ticker) {
+    if (!gdata) return null;
+    return gdata.stocks[String(ticker || '').trim()] || null;
+  }
+
+  // 第 i 天的漲跌%。沒有這一檔、或那天沒值，回 null（不是 0）。
+  // **「那天沒成交」與「那天沒漲跌」不是同一件事**，混在一起會讓等權平均失真。
+  function pctAt(ticker, i) {
+    if (!gdata) return null;
+    var row = gdata.pct[String(ticker || '').trim()];
+    if (!Array.isArray(row)) return null;
+    var v = row[i];
+    return (typeof v === 'number' && isFinite(v)) ? v : null;
+  }
+
+  // 等權平均。**回傳實際用到的家數**，不是名目家數——
+  // 一半成員那天沒成交的話，平均值的意義完全不同，頁面要看得到這件事。
+  function equalAvg(members, i) {
+    var sum = 0, n = 0;
+    for (var k = 0; k < members.length; k++) {
+      var v = pctAt(members[k], i);
+      if (v !== null) { sum += v; n += 1; }
+    }
+    return n ? { pct: Math.round(sum / n * 100) / 100, used: n } : { pct: null, used: 0 };
+  }
+
+  // 一檔股票從 from 到 to（含）的累積漲幅%。
+  // **Π(1 + 每日漲跌%) − 1，不是頭尾收盤價相除**——除權息日會變成假跌。
+  // 那天沒成交（null）視為 0%：沒有成交就沒有價格變化，這個處理是對的。
+  function cumPct(ticker, from, to) {
+    if (!gdata) return null;
+    var row = gdata.pct[String(ticker || '').trim()];
+    if (!Array.isArray(row)) return null;
+    var f = 1, any = false;
+    for (var i = from; i <= to && i < row.length; i++) {
+      var v = row[i];
+      if (typeof v === 'number' && isFinite(v)) { f *= 1 + v / 100; any = true; }
+    }
+    return any ? Math.round((f - 1) * 10000) / 100 : null;
+  }
+
+  // 走勢圖用的序列：從 from 起算，每一天的累積漲幅%（第一天是 0）。
+  function cumSeries(ticker, from, to) {
+    if (!gdata) return [];
+    var row = gdata.pct[String(ticker || '').trim()];
+    if (!Array.isArray(row)) return [];
+    var out = [0], f = 1;
+    for (var i = from + 1; i <= to && i < row.length; i++) {
+      var v = row[i];
+      if (typeof v === 'number' && isFinite(v)) f *= 1 + v / 100;
+      out.push(Math.round((f - 1) * 10000) / 100);
+    }
+    return out;
+  }
+
+  // 族群的序列 ＝ 成員各自累積之後取平均（**買進後持有的等權**，
+  // 也就是「期初各買一份、中間不調整」——那才是看圖的人心裡想的那個數字）。
+  // 不是「每日漲跌先平均再串起來」（那是每天再平衡，結果會不一樣）。
+  function groupSeries(members, from, to) {
+    if (!gdata) return [];
+    var cols = [];
+    for (var k = 0; k < members.length; k++) {
+      var s = cumSeries(members[k], from, to);
+      if (s.length) cols.push(s);
+    }
+    if (!cols.length) return [];
+    var len = 0;
+    for (var c = 0; c < cols.length; c++) len = Math.max(len, cols[c].length);
+    var out = [];
+    for (var i = 0; i < len; i++) {
+      var sum = 0, n = 0;
+      for (var j = 0; j < cols.length; j++) {
+        if (i < cols[j].length) { sum += cols[j][i]; n += 1; }
+      }
+      out.push(n ? Math.round(sum / n * 100) / 100 : null);
+    }
+    return out;
+  }
+
+  // 族群清單：官方產業別（兩個市場各自一條）＋ 主題族群。
+  // 官方產業用 market.json 的 ind 現算，所以不必另外維護名單。
+  function groupList() {
+    if (!gdata) return [];
+    var byInd = {};
+    Object.keys(gdata.stocks).forEach(function (code) {
+      var v = gdata.stocks[code];
+      if (!v.ind || !v.mkt) return;
+      var key = 'ind:' + v.mkt + ':' + v.ind;
+      if (!byInd[key]) {
+        byInd[key] = { key: key, kind: 'ind', parent: v.mkt, name: v.ind,
+                       mkt: v.mkt, members: [] };
+      }
+      byInd[key].members.push(code);
+    });
+    var out = Object.keys(byInd).sort().map(function (k) { return byInd[k]; });
+    gdata.groups.forEach(function (g) {
+      out.push({ key: 'theme:' + g.id, kind: 'theme', parent: g.parent,
+                 name: g.name, mkt: null, members: (g.members || []).slice(),
+                 note: g.note || '' });
+    });
+    return out;
+  }
+
+  // 官方類股指數的漲跌%。**只有上市的產業別有**；
+  // 上櫃產業與主題族群沒有官方指數，回 null，頁面標「—」，
+  // 絕不拿自己算的等權數字冒充官方。
+  function officialPct(g) {
+    if (!gdata || !g || g.kind !== 'ind' || g.mkt !== '上市') return null;
+    var name = gdata.sectorOf[g.name];
+    if (!name) return null;
+    for (var i = 0; i < gdata.sectors.length; i++) {
+      if (gdata.sectors[i].name === name) {
+        var v = gdata.sectors[i].chgPct;
+        return (typeof v === 'number' && isFinite(v)) ? v : null;
+      }
+    }
+    return null;
+  }
+
+  // 排行榜一列。i 預設是最後一天（＝最近一個交易日）。
+  function groupRanking(i) {
+    if (!gdata) return [];
+    var idx = (typeof i === 'number') ? i : gdata.dates.length - 1;
+    return groupList().map(function (g) {
+      var e = equalAvg(g.members, idx);
+      return { key: g.key, kind: g.kind, parent: g.parent, name: g.name,
+               mkt: g.mkt, members: g.members, count: g.members.length,
+               used: e.used, equal: e.pct, official: officialPct(g) };
+    });
+  }
+
+  // groups.json 裡找不到的代號（改代號或下市）。
+  // **這只是頁面上標一下，不是錯誤**——寫死「某一檔一定在名錄裡」正是
+  // build 25／26 讓每日排程三成的日子在失敗的那個坑。
+  function unknownMembers() {
+    if (!gdata) return [];
+    var out = [];
+    gdata.groups.forEach(function (g) {
+      (g.members || []).forEach(function (c) {
+        if (!gdata.stocks[c] && !closeOf(c)) out.push({ group: g.id, ticker: c });
+      });
+    });
+    return out;
+  }
+
+  function latestEps(ticker) {
+    if (!gdata) return null;
+    var m = gdata.eps[String(ticker || '').trim()];
+    if (!m) return null;
+    var keys = Object.keys(m).sort();
+    if (!keys.length) return null;
+    var k = keys[keys.length - 1];
+    return { quarter: k, eps: m[k], quarters: keys.length };
+  }
+
   function requestPersistence() {
     if (!navigator.storage || !navigator.storage.persist) return Promise.resolve(null);
     return navigator.storage.persisted()
@@ -1314,6 +1524,20 @@
     currentPushSub: currentPushSub,
     subJson: subJson,
     loadCloses: loadCloses,
+    loadGroupData: loadGroupData,
+    hasGroupData: hasGroupData,
+    groupData: groupData,
+    marketOf: marketOf,
+    pctAt: pctAt,
+    equalAvg: equalAvg,
+    cumPct: cumPct,
+    cumSeries: cumSeries,
+    groupSeries: groupSeries,
+    groupList: groupList,
+    officialPct: officialPct,
+    groupRanking: groupRanking,
+    unknownMembers: unknownMembers,
+    latestEps: latestEps,
     closeOf: closeOf,
     hasCloses: hasCloses,
     closeDates: closeDates,
