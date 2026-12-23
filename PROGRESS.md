@@ -12,22 +12,23 @@
 
 ## 1. 目前狀態（更新日期：2026-12-23）
 
-- **版本**：**build 27**。三處版本號同步（`index.html` 的 `app-build`、`app.js` 的
-  `BUILD`、`sw.js` 的 `CACHE`）皆為 27。
+- **版本**：**build 28**。三處版本號同步（`index.html` 的 `app-build`、`app.js` 的
+  `BUILD`、`sw.js` 的 `CACHE`）皆為 28。
   中間經過：build 19（修 gist 推送不帶 `lastPushAt`）、build 20（補 `navigator.share`）、
   build 21（抓昨收）、build 22（LINE 直達）、build 23（收盤通知）、
   build 24（修 build 23 的十件事）、build 25（修 build 24 的三件事＋補 matchTickers 的測試）、
   build 26（通知端到端通了之後逐字檢查三輪，找到 22 件並全部修掉）、
-  **build 27（第七包：族群排行榜。四個分頁、五個新資料檔、兩套新測試）**。
+  build 27（第七包：族群排行榜。四個分頁、五個新資料檔、兩套新測試）、
+  **build 28（補上櫃的官方產業類指數＋櫃買指數 benchmark）**。
 - **網址**：https://abc15642394-ctrl.github.io/implied-valuation/（public repo，Pages 根目錄 `docs/`）
-- **技術**：無建置流程的 vanilla JS，三個 IIFE 依序載入：`valuation.js`（兩段式 DCF，100 行、從未改過）→ `store.js`（localStorage，資料 key `iv-calc-v1`，`schemaVersion: 2`；**1566 行**）→ `app.js`（UI，**3714 行**）。
-  `app.css` 2124 行、`index.html` 666 行、`sw.js` 181 行。
-  另有 `.github/scripts/`：`build_prices.py`（抓收盤）、`build_market.py`（423 行，
-  本益比／EPS／月營收／產業別／類股指數）、`build_history.py`（274 行，每日漲跌幅）、
-  `notify.mjs`（發通知），以及**六套測試**：
-  `test_notify.mjs`（293 項）／`test_market.py`（133 項）／`test_store.mjs`（126 項）／
-  `test_groups.mjs`（101 項）／`test_match.mjs`（78 項）／`test_prices.py`（78 項）。
-  合計 **809 項**，每一條都做過突變測試。
+- **技術**：無建置流程的 vanilla JS，三個 IIFE 依序載入：`valuation.js`（兩段式 DCF，100 行、從未改過）→ `store.js`（localStorage，資料 key `iv-calc-v1`，`schemaVersion: 2`；**1658 行**）→ `app.js`（UI，**3739 行**）。
+  `app.css` 2130 行、`index.html` 667 行、`sw.js` 181 行。
+  另有 `.github/scripts/`：`build_prices.py`（224 行，抓收盤）、`build_market.py`（613 行，
+  本益比／EPS／月營收／產業別／**兩個市場的類股指數**）、`build_history.py`（350 行，
+  每日漲跌幅＋兩個指數）、`notify.mjs`（發通知），以及**六套測試**：
+  `test_notify.mjs`（293 項）／`test_market.py`（204 項）／`test_groups.mjs`（159 項）／
+  `test_store.mjs`（126 項）／`test_match.mjs`（78 項）／`test_prices.py`（78 項）。
+  合計 **938 項**，每一條都做過突變測試。
   唯一的執行期依賴是 `web-push@3.6.7`，只有 Actions 的通知腳本用到。
 - **四個分頁**：追蹤清單／隱含總表／AI insight／**族群**（build 27 新增）。
 - **`docs/` 底下的資料檔**（全部由 Actions 每個交易日重建）：
@@ -266,8 +267,8 @@ gist 的內容是檔案，壞成什麼樣都有可能。修法是只在它是數
 第三輪就是讀那五個的 diff 才抓到的。檔案清單是從 commit `6db2ab0` 核對的。）
 
 **測試（build 23 起逐包累積，目前六套）**：`test_notify.mjs` 293 項、
-`test_market.py` 133 項、`test_store.mjs` 126 項、`test_groups.mjs` 101 項、
-`test_match.mjs` 78 項、`test_prices.py` 78 項，合計 **809 項**。
+`test_market.py` 204 項、`test_groups.mjs` 159 項、`test_store.mjs` 126 項、
+`test_match.mjs` 78 項、`test_prices.py` 78 項，合計 **938 項**。
 （build 26 時是四套 500 項；第 7 包新增 `test_market.py` 與 `test_groups.mjs`，
 並擴充了 `test_store.mjs` 與 `test_match.mjs`。）
 都不裝東西、不碰網路、不需要 secret，workflow 最後一步會跑。
@@ -312,8 +313,8 @@ LINE 訊息比對的四個守門規則、斷言不可以依賴「某一檔今天
   **不做線上寫檔**——repo 是公開的，而族群分類是他的看法，用複製貼上貼回來。
 28. **官方類股指數與成員等權平均並列，不二選一。**（2026-12-23，使用者選的）
   → 為什麼：兩者差很多時本身就是訊號（「只有權值股在飛」vs「整群在動」）。
-  **官方那一欄只有上市的產業別有值**；上櫃與主題族群沒有官方指數，那一格標「—」，
-  絕不拿自己算的等權數字冒充官方。
+  **官方那一欄上市 32 類、上櫃 21 類有值**（build 28 起）；主題族群與官方沒發
+  指數的那幾類標「—」，滑過去會說是哪一種。絕不拿自己算的等權數字冒充官方。
 29. **`history.json` 存每日漲跌幅，不存收盤價。**（2026-12-23）
   → 為什麼：拿頭尾收盤價相除是**錯的**，除權息日股價跳空但那不是真的跌，
   而台股 7–9 月是除權息旺季。官方的漲跌價差以除權息參考價為基準，
@@ -446,6 +447,24 @@ LINE 訊息比對的四個守門規則、斷言不可以依賴「某一檔今天
   專案裡已經為 `.modal`／`.blocker`／`.env-tag`／`.fatal`／`.editing`／
   `.star-note-input`／`.band-legend` 各寫過一條，這次是 `.filters`／`.status-bar`。
   **又是實機驗證才看出來的。**
+33. **❌❌ 「櫃買沒有發布產業類股指數」**（build 27 寫進三個檔案與一份計畫，
+  build 28 推翻）→ **有的，22 個產業類指數**，端點是
+  `POST https://www.tpex.org.tw/www/zh-tw/indexInfo/sectinx`。
+  我用「猜端點名稱」去找（猜了四個，全部 302 回 HTML），然後把
+  **「猜不到」記成了「不存在」**，還寫成註解留給未來的自己。
+  更糟的是我據此跟使用者說上櫃「全部是整體或主題型指數」——那是錯的。
+  → **教訓：猜不到不等於不存在。** 正確的查法是打開那個網站、從選單一層層
+  點下去、攔截它自己送出的請求。OpenAPI 目錄沒有，不代表網站沒有
+  （那 225 個端點我後來真的全掃過，確實一支產業指數都沒有——
+  但網站用的是另一組不在目錄裡的端點）。
+34. **❌ 「送錯日期格式，伺服器會報錯」**（build 28）→ **三支端點三種行為**：
+  `sectinx` 與 `idxsm` 對 `20261001` 回 `stat='參數輸入錯誤'`，
+  但 **`inx` 回 `stat='ok'` 並直接給最新一個月**；而 `sectinx` 對**空日期**
+  也回 `ok`、直接給今天的。所以唯一安全的做法是**核對回應自己標的日期**，
+  不可以假設「沒報錯就是拿到要的那天」。
+35. **❌ 「六個顏色夠用」**（build 28）→ 走勢圖最多 5 項 ＋ 2 條 benchmark
+  ＝ 7 條線，`i % 6` 會讓第 7 條繞回 c0 跟第 1 項撞色。兩條都在圖上，
+  而且不會有任何錯誤。**加第二條 benchmark 時自己算出來的，不是看出來的。**
 
 ## 5. 待使用者回覆的問題
 
@@ -537,16 +556,21 @@ LINE 訊息比對的四個守門規則、斷言不可以依賴「某一檔今天
 上線後用正式網址與真實資料重跑。**版面驗證要用真實長度的資料，不要用短名稱測試資料**
 （第 4 節第 15 條）。
 
-build 23–26 之後再加四項，而且**這四項是可以自動跑的**，不必每次靠人記得：
+build 23–26 之後再加上自動測試，而且**這些是可以自動跑的**，不必每次靠人記得：
 
 ```
 node .github/scripts/test_notify.mjs     # 293 項
-node .github/scripts/test_store.mjs      #  80 項
-node .github/scripts/test_match.mjs      #  76 項
-python3 .github/scripts/test_prices.py   #  51 項（build 26 新增）
+python3 .github/scripts/test_market.py   # 204 項（build 27 新增）
+node .github/scripts/test_groups.mjs     # 159 項（build 27 新增）
+node .github/scripts/test_store.mjs      # 126 項
+node .github/scripts/test_match.mjs      #  78 項
+python3 .github/scripts/test_prices.py   #  78 項（build 26 新增）
 ```
 
 不裝東西、不碰網路、不需要 secret；workflow 最後一步也會跑。
+**`test_market.py` 開頭會把兩個 build 腳本的 `fetch` 與 `post_form` 換成會爆的
+版本**——build 28 有一次就是純函式裡偷偷多了一次請求，餵假資料的測試開始
+真的打官方站，而那在 CI 上看起來一樣是綠的。
 **改完程式請先跑這四套，再讀一遍自己寫的每一段**（第 4 節第 16 條），
 而且新增的斷言要先確認在修之前會紅（第 17、20、22 條）。
 
@@ -558,6 +582,20 @@ python3 .github/scripts/test_prices.py   #  51 項（build 26 新增）
 
 ## 更新紀錄
 
+- **2026-12-23：build 28——補上櫃的官方產業類指數。**
+  起因是使用者問「圖二的內容為什麼只有上市的股票？」。查下去才發現
+  build 27 寫在三個檔案裡的「上櫃完全沒有官方類指數」**是錯的**
+  （第 4 節第 33 條）。櫃買有 22 個產業類指數，只是端點不在 OpenAPI 目錄裡。
+  → 新增 `sectinx` 端點的接法；`indices.json` 改成**每個市場各一份**
+  （25 個產業名稱兩邊都有，共用一張表會讓 823 檔股票靜默讀到另一個市場的
+  數字）；`store.js` 新舊兩種形狀都吃（正式站的資料檔由排程覆寫，跟 app 的
+  檔案不同時間更新，只認新形狀會讓**整個族群頁**變成「資料還沒產生」）；
+  走勢圖多一條**櫃買指數** benchmark（上櫃族群本來只能跟加權指數比，
+  比錯對象）；「—」的說明分成四種情況；配色從 6 色加到 8 色。
+  上櫃 28 類產業對上 21 類（823/861 檔，95.6%），其餘 7 類櫃買真的沒發指數。
+  測試從 809 項擴到 **938 項**，做了 **19 次突變測試**，其中 3 次抓到
+  空心或缺漏的斷言（「有 22 檔但沒有櫃買指數」那條其實是被對照率擋下的、
+  `tpex_index_pct` 的日期核對完全沒被測到、`indices.json` 內容壞掉也沒被測到）。
 - **2026-12-23：第 7 包（族群排行榜，build 27）上線。** 由主 session 自己補寫。
   **先修了一件不在這一包範圍裡的事**：每日排程大約三成的日子在最後一步失敗，
   根因是 `test_match.mjs` 把 `910322`（康師傅-DR）與四檔跟年份相撞的小型股

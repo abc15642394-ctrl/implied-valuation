@@ -74,19 +74,40 @@ function files(over = {}) {
         '00400A': [0.1, 0.2, -2.98],
         // 加權指數。**它跟股票存在同一份檔案裡**，所以 benchmark 跟別條線
         // 畫的是同一種東西（區間累積漲幅），不是「今天漲跌%」。
-        '_TWII': [0.3, -1.0, -2.16]
+        '_TWII': [0.3, -1.0, -2.16],
+        // 櫃買指數。上櫃的族群要比的是它，不是加權指數。
+        '_TPEX': [-0.5, 1.5, -4.63]
       }
     },
+    // schema 2：每個市場各一份類指數。
+    //
+    // ⚠️ **兩個市場刻意都有「電子零組件業」，而且數字不同**（上市 −5.08、
+    // 上櫃 +1.23）。真實資料裡有 25 個產業名稱兩邊都有，共用一張對照表的話
+    // 823 檔股票會靜默讀到另一個市場的數字——不報錯、不是 null。
+    // 這份假資料就是為了讓那種錯誤一定會被抓到。
     'indices.json': {
-      date: '2026-12-22',
+      schema: 2,
+      date: { 上市: '2026-12-22', 上櫃: '2026-12-22' },
       twii: { name: '發行量加權股價指數', close: 38667.49, chgPct: -2.16 },
-      sectors: [
-        { name: '半導體類指數', close: 1000, chgPct: -3.1 },
-        { name: '電子零組件類指數', close: 500, chgPct: -5.08 },
-        { name: '運動休閒類指數', close: 51.27, chgPct: null }
-      ],
-      sectorOf: { 半導體業: '半導體類指數', 電子零組件業: '電子零組件類指數',
-        運動休閒: '運動休閒類指數' }
+      tpex: { name: '櫃買指數', close: 289.94, chgPct: -4.63 },
+      上市: {
+        ok: true,
+        sectors: [
+          { name: '半導體類指數', close: 1000, chgPct: -3.1 },
+          { name: '電子零組件類指數', close: 500, chgPct: -5.08 },
+          { name: '運動休閒類指數', close: 51.27, chgPct: null }
+        ],
+        sectorOf: { 半導體業: '半導體類指數', 電子零組件業: '電子零組件類指數',
+          運動休閒: '運動休閒類指數' }
+      },
+      上櫃: {
+        ok: true,
+        sectors: [
+          { name: '電子零組件業', close: 120, chgPct: 1.23 },
+          { name: '生技醫療', close: 90, chgPct: null }
+        ],
+        sectorOf: { 電子零組件業: '電子零組件業', 生技醫療業: '生技醫療' }
+      }
     },
     'groups.json': {
       schemaVersion: 1,
@@ -100,6 +121,18 @@ function files(over = {}) {
   Object.keys(over).forEach((k) => { base[k] = over[k]; });
   return base;
 }
+
+// build 27 的舊形狀：只有上市、一層結構。正式站的 indices.json 由每日排程
+// 覆寫，跟 app 的檔案不是同一個時間點更新，所以**這份一定要還能用**。
+const OLD_INDICES = {
+  date: '2026-12-22',
+  twii: { name: '發行量加權股價指數', close: 38667.49, chgPct: -2.16 },
+  sectors: [
+    { name: '半導體類指數', close: 1000, chgPct: -3.1 },
+    { name: '電子零組件類指數', close: 500, chgPct: -5.08 }
+  ],
+  sectorOf: { 半導體業: '半導體類指數', 電子零組件業: '電子零組件類指數' }
+};
 
 function loadStore(fileMap) {
   const localStorage = (() => {
@@ -230,8 +263,15 @@ async function testOfficial() {
   const find = (k) => list.filter((g) => g.key === k)[0] || null;
 
   eq('上市半導體業的官方漲跌%', S.officialPct(find('ind:上市:半導體業')), -3.1);
-  eq('**上櫃產業沒有官方指數 → null（頁面標「—」）**',
-    S.officialPct(find('ind:上櫃:電子零組件業')), null);
+  // build 28 起上櫃也有官方類指數了。**這一條是相撞的守門**：
+  // 兩個市場都有「電子零組件業」，上市是 −5.08、上櫃是 +1.23。
+  // 查錯市場不會報錯、不會是 null，就是顯示另一個市場的數字。
+  eq('**上櫃的電子零組件業拿到上櫃自己的 +1.23**',
+    S.officialPct(find('ind:上櫃:電子零組件業')), 1.23);
+  ok('**而且絕對不是上市的 −5.08**',
+    S.officialPct(find('ind:上櫃:電子零組件業')) !== -5.08);
+  eq('同一個名字、問上市 → 拿到上市自己的 −5.08',
+    S.officialPct({ kind: 'ind', mkt: '上市', name: '電子零組件業' }), -5.08);
   eq('**主題族群沒有官方指數 → null**', S.officialPct(find('theme:ai')), null);
   // 主題族群就算自稱上市、名字剛好撞到某個產業，也不可以拿到官方數字
   //（第一版只靠 mkt 那道擋，kind 那道其實沒被測到）
@@ -269,7 +309,8 @@ async function testList() {
   eq('排行榜：官方數字', semiRow.official, -3.1);
 
   const otc = rank.filter((r) => r.key === 'ind:上櫃:電子零組件業')[0] || {};
-  eq('上櫃那一列的官方欄是 null', otc.official, null);
+  eq('上櫃那一列的官方欄是上櫃自己的數字', otc.official, 1.23);
+  ok('不是上市的 −5.08', otc.official !== -5.08);
   // 第三天 1815 是 −50、5555 是 0（真的 0%，不是沒成交）→ 平均 −25、用到 2 家
   eq('上櫃那一列仍然有等權平均', otc.equal, -25);
   eq('5555 第三天是真的 0%，所以兩家都算進去', otc.used, 2);
@@ -375,16 +416,73 @@ function testRealFiles() {
     JSON.stringify(g.groups.flatMap((x) => x.members.filter((c) => !/^[0-9]{4,6}[A-Z]?$/.test(c)))));
 
   const ix = JSON.parse(read('docs/indices.json'));
+  eq('indices.json 是 schema 2', ix.schema, 2);
   ok('indices.json 有加權指數', !!ix.twii && ix.twii.name === '發行量加權股價指數');
-  ok('類指數 30 檔以上', ix.sectors.length >= 30, String(ix.sectors.length));
-  ok('產業對照表 30 筆以上', Object.keys(ix.sectorOf).length >= 30,
-    String(Object.keys(ix.sectorOf).length));
+  // 降級時 tpex 是 null，那是合法的（理由同上）
+  ok('indices.json 的櫃買指數欄位形狀對',
+    ix.tpex === null || (!!ix.tpex && ix.tpex.name === '櫃買指數'),
+    JSON.stringify(ix.tpex));
+  ok('上市類指數 30 檔以上', ix['上市'].sectors.length >= 30,
+    String(ix['上市'].sectors.length));
+  ok('上市產業對照 30 筆以上', Object.keys(ix['上市'].sectorOf).length >= 30,
+    String(Object.keys(ix['上市'].sectorOf).length));
+  // ⚠️ **這裡不可以斷言 `上櫃.ok === true`。** 櫃買那支端點抓不到時，
+  // 設計上就是要降級（ok:false、頁面標示「這次沒有」），而 workflow 裡
+  // build_market 那一步是 continue-on-error——斷言 true 的話，一次連線失敗
+  // 就會讓整個 workflow 變紅，剛好跟「降級不是失敗」的設計相反。
+  // 這一段測的是**形狀對不對**，不是今天抓到了沒有。
+  ok('上櫃那一塊有 ok 旗標', typeof ix['上櫃'].ok === 'boolean');
+  ok('上櫃那一塊有 sectors 陣列', Array.isArray(ix['上櫃'].sectors));
+  if (ix['上櫃'].ok) {
+    ok('上櫃 ok 時類指數 20 檔以上', ix['上櫃'].sectors.length >= 20,
+      String(ix['上櫃'].sectors.length));
+    ok('上櫃 ok 時產業對照 18 筆以上', Object.keys(ix['上櫃'].sectorOf).length >= 18,
+      String(Object.keys(ix['上櫃'].sectorOf).length));
+  } else {
+    eq('上櫃降級時 sectors 是空的（不要半套）', ix['上櫃'].sectors, []);
+    eq('上櫃降級時 sectorOf 是空的', ix['上櫃'].sectorOf, {});
+  }
+
+  // **兩個市場的對照表不可以指到同一檔類指數。** 25 個產業名稱兩邊都有，
+  // 共用一張表的話 823 檔股票會靜默讀到另一個市場的數字。
+  const shared = Object.values(ix['上市'].sectorOf)
+    .filter((v) => Object.values(ix['上櫃'].sectorOf).indexOf(v) >= 0);
+  eq('兩個市場的對照表沒有任何重疊', shared, []);
+  // 而且每一個對照到的名字，都要真的在自己那一塊的 sectors 裡找得到
+  for (const mkt of ['上市', '上櫃']) {
+    const names = ix[mkt].sectors.map((x) => x.name);
+    const miss = Object.values(ix[mkt].sectorOf).filter((v) => names.indexOf(v) < 0);
+    eq(`${mkt}：對照到的類指數都在自己的 sectors 裡`, miss, []);
+  }
+  // 漲跌% 的量級要合理：類指數單日 ±20% 以上一定是算法錯了（例如誤把點數當 %）
+  for (const mkt of ['上市', '上櫃']) {
+    const wild = ix[mkt].sectors
+      .filter((x) => typeof x.chgPct === 'number' && Math.abs(x.chgPct) > 20)
+      .map((x) => `${x.name} ${x.chgPct}`);
+    eq(`${mkt}：沒有單日超過 ±20% 的類指數`, wild, []);
+  }
+  ok('櫃買指數的漲跌% 也在合理範圍',
+    !ix.tpex || ix.tpex.chgPct === null || Math.abs(ix.tpex.chgPct) <= 20,
+    JSON.stringify(ix.tpex));
 
   const h = JSON.parse(read('docs/history.json'));
   ok('history.json 有 30 個以上交易日', h.dates.length >= 30, String(h.dates.length));
   ok('日期由舊到新排序', h.dates.join() === h.dates.slice().sort().join());
   const lens = new Set(Object.keys(h.pct).map((c) => h.pct[c].length));
   eq('每一檔的陣列長度都一致', [...lens], [h.dates.length]);
+  ok('history.json 有加權指數的序列', Array.isArray(h.pct['_TWII']));
+  // **_TPEX 的長度一定要跟 dates 一樣**，否則走勢圖的 benchmark 會錯位
+  // _TPEX 可以整個不存在（回補前），但**存在的話長度一定要對**，
+  // 否則走勢圖的 benchmark 會錯位。
+  ok('history.json 有櫃買指數的序列', Array.isArray(h.pct['_TPEX']));
+  if (Array.isArray(h.pct['_TPEX'])) {
+    eq('櫃買指數的序列長度 ＝ 交易日數', h.pct['_TPEX'].length, h.dates.length);
+    const tpNull = h.pct['_TPEX'].filter((v) => v === null).length;
+    // 抓不到的日子是 null（陣列長度仍然對齊）。偶爾一兩天可以，一半以上
+    // 代表那支端點壞了，而那是安靜壞掉——benchmark 會變成斷斷續續的線。
+    ok('櫃買指數沒抓到的日子不到一半', tpNull * 2 < h.dates.length,
+      `${tpNull}/${h.dates.length} 天是 null`);
+  }
 
   const m = JSON.parse(read('docs/market.json'));
   ok('market.json 有 asOf', !!m.asOf && !!m.asOf['上市']);
@@ -410,6 +508,131 @@ function testRealFiles() {
     JSON.stringify(members.filter((c) => !m.stocks[c])));
 }
 
+
+// ---- 7. indices.json 的兩種形狀（build 28）----
+
+async function testIndicesShapes() {
+  // **舊形狀一定要還能用。** 正式站的 indices.json 由每日排程覆寫，
+  // 跟 app 的檔案不是同一個時間點更新。只認新形狀的話，舊檔案會讓
+  // okI 變成 false——而那不是「官方欄變空」，是**整個族群頁顯示
+  // 「資料還沒產生」**。反過來（舊 app 遇到新檔案）也一樣。
+  const S = await withData({ 'indices.json': OLD_INDICES });
+  ok('**舊形狀：整頁照常有資料（不是「資料還沒產生」）**', S.hasGroupData());
+  eq('舊形狀：上市的官方數字照樣讀得到',
+    S.officialPct({ kind: 'ind', mkt: '上市', name: '半導體業' }), -3.1);
+  eq('舊形狀：上櫃回 null（那份檔案裡沒有）',
+    S.officialPct({ kind: 'ind', mkt: '上櫃', name: '電子零組件業' }), null);
+  // **而且要分得出「這份檔案沒有」與「櫃買沒發布」**
+  eq('舊形狀：上櫃的原因是 unavailable，不是 nosector',
+    S.officialWhy({ kind: 'ind', mkt: '上櫃', name: '電子零組件業' }), 'unavailable');
+  eq('舊形狀：hasOfficial(上市) 是 true', S.hasOfficial('上市'), true);
+  eq('舊形狀：hasOfficial(上櫃) 是 false', S.hasOfficial('上櫃'), false);
+  eq('舊形狀：沒有櫃買指數', S.groupData().tpex, null);
+
+  // 新形狀
+  const S2 = await withData();
+  eq('新形狀：hasOfficial 兩個市場都 true',
+    [S2.hasOfficial('上市'), S2.hasOfficial('上櫃')], [true, true]);
+  eq('新形狀：櫃買指數讀得到', S2.groupData().tpex.chgPct, -4.63);
+
+  // ok=false 的那一塊要當成「沒有」，不是當成空的類指數清單
+  const degraded = JSON.parse(JSON.stringify(files()['indices.json']));
+  degraded['上櫃'] = { ok: false, sectors: [], sectorOf: {} };
+  const S3 = await withData({ 'indices.json': degraded });
+  ok('降級：整頁照常有資料', S3.hasGroupData());
+  eq('降級：上櫃回 null',
+    S3.officialPct({ kind: 'ind', mkt: '上櫃', name: '電子零組件業' }), null);
+  eq('降級：原因是 unavailable', S3.officialWhy(
+    { kind: 'ind', mkt: '上櫃', name: '電子零組件業' }), 'unavailable');
+
+  // **ok 是 true 但 sectorOf 裡沒有這一類** → 那是「櫃買沒發這一類的指數」
+  eq('官方沒發這一類 → 原因是 nosector',
+    S2.officialWhy({ kind: 'ind', mkt: '上櫃', name: '食品工業' }), 'nosector');
+  eq('主題族群 → 原因是 theme',
+    S2.officialWhy({ kind: 'theme', mkt: null, name: 'AI' }), 'theme');
+  eq('有數字 → 原因是 ok',
+    S2.officialWhy({ kind: 'ind', mkt: '上櫃', name: '電子零組件業' }), 'ok');
+  // 類指數的 chgPct 是 null 時，officialPct 回 null 但原因仍然是 ok
+  //（指數存在、只是那天沒有數字）——頁面標「—」，**不可以標成 0**
+  eq('上櫃：chgPct 是 null → officialPct 回 null，不是 0',
+    S2.officialPct({ kind: 'ind', mkt: '上櫃', name: '生技醫療業' }), null);
+
+  // 壞掉的 indices.json → 整頁沒資料，**不要半套渲染**。
+  // 檔案整個不見有測（testLoad），但**內容壞掉原本完全沒測**
+  //（突變測試 Ⓐ Ⓑ Ⓒ 抓到的）。
+  const bad = async (name, mutate) => {
+    const ix = JSON.parse(JSON.stringify(files()['indices.json']));
+    mutate(ix);
+    const Sx = await withData({ 'indices.json': ix });
+    eq(name, Sx.hasGroupData(), false);
+  };
+  await bad('新形狀但缺上市那一塊 → 整頁沒資料', (ix) => { delete ix['上市']; });
+  await bad('上市的 sectors 不是陣列 → 整頁沒資料',
+    (ix) => { ix['上市'].sectors = { a: 1 }; });
+  // twii 不見的話 app.js 的 d.twii.chgPct 會直接丟錯
+  await bad('新形狀缺 twii → 整頁沒資料', (ix) => { delete ix.twii; });
+
+  const badOld = async (name, mutate) => {
+    const ix = JSON.parse(JSON.stringify(OLD_INDICES));
+    mutate(ix);
+    const Sx = await withData({ 'indices.json': ix });
+    eq(name, Sx.hasGroupData(), false);
+  };
+  await badOld('舊形狀的 sectors 不是陣列 → 整頁沒資料',
+    (ix) => { ix.sectors = 'oops'; });
+  await badOld('舊形狀缺 sectors → 整頁沒資料', (ix) => { delete ix.sectors; });
+  await badOld('舊形狀缺 twii → 整頁沒資料', (ix) => { delete ix.twii; });
+}
+
+
+// ---- 8. official 只有最後一天才有值 ----
+
+async function testOfficialOnlyLatest() {
+  const S = await withData();
+  // indices.json 只存**當天**的類指數，沒有歷史。問別天的排行榜時
+  // official 必須是 null——不然 equal 是第 0 天的、official 卻是今天的，
+  // 兩個數字並排在同一列，看起來完全正常。
+  const r0 = S.groupRanking(0).filter((r) => r.key === 'ind:上市:半導體業')[0] || {};
+  eq('**問第 0 天 → official 是 null**', r0.official, null);
+  eq('問第 0 天 → 原因是 notlatest', r0.officialWhy, 'notlatest');
+  ok('但 equal 照樣是第 0 天的', typeof r0.equal === 'number');
+  eq('第 0 天的等權平均', r0.equal, 0);
+
+  const rLast = S.groupRanking(2).filter((r) => r.key === 'ind:上市:半導體業')[0] || {};
+  eq('明確問最後一天 → official 有值', rLast.official, -3.1);
+  const rDef = S.groupRanking().filter((r) => r.key === 'ind:上市:半導體業')[0] || {};
+  eq('不帶參數（預設最後一天）→ official 有值', rDef.official, -3.1);
+}
+
+
+// ---- 9. 櫃買指數的每日序列（_TPEX）----
+
+async function testTpexSeries() {
+  const S = await withData();
+  ok('有 _TPEX 的序列', S.hasTpexSeries());
+  const ser = S.tpexSeries(0, 2);
+  eq('長度跟交易日一樣', ser.length, 3);
+  eq('第一天是 0（那一天是基準日）', ser[0], 0);
+  // Π(1+r)−1，從 from+1 開始：(1+0.015)(1−0.0463) − 1
+  near('累積漲幅是連乘，不是相加', ser[2], ((1 + 0.015) * (1 - 0.0463) - 1) * 100);
+  ok('不是把三天相加（那會是 −3.63）', Math.abs(ser[2] - (-0.5 + 1.5 - 4.63)) > 0.1);
+  ok('**跟加權指數不是同一條**', S.tpexSeries(0, 2)[2] !== S.twiiSeries(0, 2)[2]);
+
+  // history.json 沒有這個鍵時（回補前）→ 回空陣列，頁面不畫
+  const h = JSON.parse(JSON.stringify(files()['history.json']));
+  delete h.pct['_TPEX'];
+  const S2 = await withData({ 'history.json': h });
+  eq('沒有 _TPEX → hasTpexSeries 是 false', S2.hasTpexSeries(), false);
+  eq('沒有 _TPEX → 序列是空陣列', S2.tpexSeries(0, 2), []);
+  ok('但加權指數那條照常在', S2.hasTwiiSeries());
+
+  // **_TPEX 不可以跑進任何族群**（它不是股票，market.json 裡沒有這個鍵）
+  const keys = S.groupList().map((g) => g.members).reduce((a, b) => a.concat(b), []);
+  eq('_TPEX 沒有混進族群成員', keys.indexOf('_TPEX'), -1);
+  eq('_TWII 也沒有', keys.indexOf('_TWII'), -1);
+}
+
+
 async function run() {
   await testLoad();
   await testPctAt();
@@ -421,6 +644,9 @@ async function run() {
   await testUnknown();
   await testTwii();
   await testEps();
+  await testIndicesShapes();
+  await testOfficialOnlyLatest();
+  await testTpexSeries();
   await testBeforeLoad();
   testRealFiles();
 

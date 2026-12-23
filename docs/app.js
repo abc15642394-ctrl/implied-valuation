@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  var BUILD = 27;           // 必須與 index.html 的 <meta name="app-build"> 一致
+  var BUILD = 28;           // 必須與 index.html 的 <meta name="app-build"> 一致
   var GAP_GOOD = -5;        // 落差 ≤ -5pp 視為市場低估
   var GAP_BAD = 5;          // 落差 ≥ +5pp 視為市場比我樂觀
   var TV_HEAVY = 60;        // 永續價值佔比 > 60% 要提醒
@@ -2175,7 +2175,7 @@
     selected: null,
     msort: { key: 'pct', dir: 'desc' },
     picks: [],              // [{type:'group'|'stock', key, label}]，最多 5 項
-    range: 10, mode: 'pct', twii: true,
+    range: 10, mode: 'pct', twii: true, tpex: true,
     frame: null, playing: false, raf: null
   };
 
@@ -2219,9 +2219,13 @@
     }
 
     var last = d.dates[d.dates.length - 1];
+    // 兩個指數並列：上市的族群要比加權，上櫃的要比櫃買，**不是同一回事**
+    //（12-23 一個 −2.16%、一個 −4.63%）。
+    var tp = d.tpex && typeof d.tpex.chgPct === 'number' ? gPct(d.tpex.chgPct) : '—';
     status.textContent = '依 ' + last + ' 收盤・上市 ' + (d.asOf['上市'] || '—')
       + '／上櫃 ' + (d.asOf['上櫃'] || '—') + '・加權指數 '
-      + (d.twii.chgPct === null ? '—' : gPct(d.twii.chgPct));
+      + (d.twii.chgPct === null ? '—' : gPct(d.twii.chgPct))
+      + '・櫃買指數 ' + tp;
 
     var unknown = Store.unknownMembers();
     var u = $('groupsUnknown');
@@ -2265,6 +2269,18 @@
 
   function groupLabel(r) { return r.parent + '｜' + r.name; }
 
+  // 官方那一格是「—」的時候，說清楚是哪一種「沒有」。
+  // **三種情況長得一模一樣**，只寫一句話一定會有人被誤導：
+  // build 27 那句「上櫃產業與主題族群沒有官方類股指數」，在補上櫃之後
+  // 對 21 個上櫃產業就是錯的。
+  function officialNaWhy(r) {
+    if (r.officialWhy === 'theme') return '主題族群是你自己圈的，沒有對應的官方指數';
+    if (r.officialWhy === 'nosector') return '官方沒有發布這個產業的類股指數';
+    if (r.officialWhy === 'unavailable') return '這次沒有拿到這個市場的官方類股指數';
+    if (r.officialWhy === 'notlatest') return '官方類股指數只有最近一個交易日的';
+    return '沒有官方類股指數';
+  }
+
   function rankRowHtml(r) {
     var on = gState.selected === r.key;
     var picked = gState.picks.some(function (p) { return p.type === 'group' && p.key === r.key; });
@@ -2274,7 +2290,7 @@
       + esc(groupLabel(r))
       + (r.kind === 'theme' ? '<span class="gp-tag">主題</span>' : '') + '</td>'
       + '<td class="num" data-gcol="official" data-label="官方">' + (r.official === null
-          ? '<span class="gp-na" title="上櫃產業與主題族群沒有官方類股指數">—</span>'
+          ? '<span class="gp-na" title="' + esc(officialNaWhy(r)) + '">—</span>'
           : deltaSpan(r.official)) + '</td>'
       + '<td class="num" data-gcol="equal" data-label="成員等權">'
       + (r.equal === null ? '—' : deltaSpan(r.equal)) + '</td>'
@@ -2409,6 +2425,7 @@
   // 每一條線的序列。族群走 groupSeries（買進後持有的等權），個股走 cumSeries。
   function pickSeries(p, from, to) {
     if (p.type === 'twii') return Store.twiiSeries(from, to);
+    if (p.type === 'tpex') return Store.tpexSeries(from, to);
     if (p.type === 'stock') return Store.cumSeries(p.key, from, to);
     var hit = Store.groupList().filter(function (g) { return g.key === p.key; });
     return hit.length ? Store.groupSeries(hit[0].members, from, to) : [];
@@ -2416,7 +2433,8 @@
 
 
 
-  function pickColorIdx(i) { return i % 6; }
+  // 8 色：最多 5 項 ＋ 兩條 benchmark ＝ 7 條線，取 6 會在第 7 條撞色。
+  function pickColorIdx(i) { return i % 8; }
 
   function ensureDefaultPicks() {
     if (gState.picks.length) return;
@@ -2438,6 +2456,9 @@
     var list = gState.picks.slice();
     if (gState.twii && Store.hasTwiiSeries()) {
       list.push({ type: 'twii', key: 'twii', label: '加權指數' });
+    }
+    if (gState.tpex && Store.hasTpexSeries()) {
+      list.push({ type: 'tpex', key: 'tpex', label: '櫃買指數' });
     }
     return list;
   }
@@ -2590,7 +2611,7 @@
         var v = row[i];
         if (typeof v === 'number' && isFinite(v)) pts.push(x(i).toFixed(1) + ',' + y(v).toFixed(1));
       }
-      var cls = 'gp-line c' + pickColorIdx(j) + (picks[j].type === 'twii' ? ' dashed' : '')
+      var cls = 'gp-line c' + pickColorIdx(j) + (picks[j].type === 'twii' || picks[j].type === 'tpex' ? ' dashed' : '')
         + (picks[j].type === 'group' ? ' thick' : '');
       if (pts.length > 1) svg += '<polyline class="' + cls + '" points="' + pts.join(' ') + '"/>';
       else if (pts.length === 1) {
@@ -2765,6 +2786,10 @@
     });
     $('chartTwii').addEventListener('change', function () {
       gState.twii = $('chartTwii').checked;
+      renderChart();
+    });
+    $('chartTpex').addEventListener('change', function () {
+      gState.tpex = $('chartTpex').checked;
       renderChart();
     });
     $('chartPlay').addEventListener('click', function () {

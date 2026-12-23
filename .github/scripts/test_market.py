@@ -30,6 +30,20 @@ def _load(name):
 bm = _load("build_market")
 bh = _load("build_history")
 
+
+# **測試一律不准連網。** 把兩個模組的對外出口換成會爆的版本——
+# 不這樣做的話，哪天某個純函式裡偷偷多了一次請求，測試會在本機安靜地連出去
+# （而且在 CI 上看起來一樣是綠的）。build 28 就是這樣撞到的：
+# tpex_day 多抓了一次櫃買指數，餵假資料的測試開始真的打官方站。
+def _no_net(*a, **k):
+    raise AssertionError("測試不可以連網——這條路徑有沒有被 stub 住？")
+
+
+bm.fetch = _no_net
+bm.post_form = _no_net
+bh.fetch = _no_net
+bh.post_form = _no_net
+
 passed = 0
 failures = []
 
@@ -558,7 +572,9 @@ def test_one_day_needs_both_markets():
     import datetime
     day = datetime.date(2026, 12, 22)
     old_tw, old_tp, old_sleep = bh.twse_day, bh.tpex_day, bh.SLEEP
+    old_ix = bh.tpex_index_pct
     bh.SLEEP = 0
+    bh.tpex_index_pct = lambda d: -4.63
     full_tw = dict(("%04d" % (1000 + i), 1.0) for i in range(950))
     full_tp = dict(("%04d" % (5000 + i), 2.0) for i in range(700))
     try:
@@ -566,7 +582,17 @@ def test_one_day_needs_both_markets():
         bh.tpex_day = lambda d: full_tp
         res = bh.one_day(day)
         eq("兩邊都有 → 收進來", res[0] if res else None, "2026-12-22")
-        eq("兩個市場併在一起", len(res[1]) if res else 0, 1650)
+        # 1650 ＝ 950 ＋ 700，**再加櫃買指數那一筆** ＝ 1651
+        eq("兩個市場併在一起，外加櫃買指數", len(res[1]) if res else 0, 1651)
+        eq("櫃買指數進得來（鍵是 _TPEX）", (res[1] if res else {}).get("_TPEX"), -4.63)
+        # 抓不到櫃買指數時**那一天照收**，只是不畫那條 benchmark
+        bh.tpex_index_pct = lambda d: None
+        with quiet():
+            res_noix = bh.one_day(day)
+        eq("抓不到櫃買指數 → 那天照收", res_noix[0] if res_noix else None, "2026-12-22")
+        eq("只是沒有 _TPEX 這個鍵",
+           "_TPEX" in (res_noix[1] if res_noix else {}), False)
+        bh.tpex_index_pct = lambda d: -4.63
 
         bh.tpex_day = lambda d: None
         eq("只有上市有 → 整天跳過", bh.one_day(day), None)
@@ -584,7 +610,243 @@ def test_one_day_needs_both_markets():
         eq("上市筆數異常 → 整天跳過", bh.one_day(day, verbose=False), None)
     finally:
         bh.twse_day, bh.tpex_day, bh.SLEEP = old_tw, old_tp, old_sleep
+        bh.tpex_index_pct = old_ix
 
+
+# ---- 8. 上櫃的官方產業類指數（build 28）----
+
+def sectinx(rows, date="115/12/23", stat="ok"):
+    """做一份 sectinx 的假回應。rows 是 [(名稱, 收市, 漲跌), ...]。"""
+    return {"stat": stat, "tables": [{
+        "title": "櫃買指數暨產業分類指數(日查詢)", "date": date,
+        "fields": ["類股名稱", "收市", "漲跌", "開市", "最高", "最低"],
+        "data": [[n, c, g, c, c, c] for n, c, g in rows]}]}
+
+
+def tpex_rows(extra=()):
+    """22 個產業 ＋ 櫃買指數，跟真實回應同構。"""
+    names = ["紡織纖維", "電機機械", "鋼鐵工業", "電子工業", "建材營造", "航運業",
+             "觀光餐旅", "其他", "化學工業", "生技醫療", "半導體業",
+             "電腦及週邊設備業", "光電業", "通信網路業", "電子零組件業",
+             "電子通路業", "資訊服務業", "其他電子業", "文化創意業", "綠能環保",
+             "數位雲端", "居家生活"]
+    rows = [(n, "100.00", "1.00") for n in names]
+    rows += list(extra)
+    rows.append(("櫃買指數", "289.94", "-14.07"))
+    return rows
+
+
+OTC_INDS = ["半導體業", "生技醫療業", "電子零組件業", "光電業", "通信網路業",
+            "資訊服務業", "電腦及週邊設備業", "其他電子業", "電子通路業",
+            "數位雲端", "綠能環保", "文化創意業", "居家生活", "觀光餐旅",
+            "建材營造", "航運業", "化學工業", "紡織纖維", "電機機械",
+            "鋼鐵工業", "其他",
+            # 這 7 類櫃買真的沒發指數
+            "塑膠工業", "油電燃氣業", "農業科技", "運動休閒", "金融業",
+            "電器電纜", "食品工業"]
+
+
+def test_tpex_sectors():
+    """上櫃的官方類指數。**漲跌那一欄是點數，不是百分比。**"""
+    blk, tp = bm.tpex_block(sectinx(tpex_rows()), "2026-12-23", OTC_INDS)
+    eq("上櫃類指數抓得到", blk["ok"], True)
+    eq("22 個產業類指數（櫃買指數本身不算）", len(blk["sectors"]), 22)
+    eq("櫃買指數另外拿出來", tp["name"] if tp else None, "櫃買指數")
+
+    # **這一條鎖住最容易出錯的算法**：漲跌是點數，要除以前收不是收市。
+    # 除以收市會得到 -4.85%，跟正確的 -4.63% 很接近、看起來毫無異狀。
+    eq("櫃買指數的漲跌% = 漲跌 ÷ (收市 − 漲跌)", tp["chgPct"] if tp else None, -4.63)
+    ok("不是把點數當百分比", (tp or {}).get("chgPct") != -14.07)
+    ok("不是誤除以收市（那會得到 -4.85）", (tp or {}).get("chgPct") != -4.85)
+
+    # 對照：現成的 norm() 就夠，不必寫上櫃專用的規則
+    mp = blk["sectorOf"]
+    eq("對上 21 個產業", len(mp), 21)
+    eq("半導體業 → 半導體業（完全比對）", mp.get("半導體業"), "半導體業")
+    # 指數叫「生技醫療」、我們叫「生技醫療業」，差一個「業」字，
+    # 而那是上櫃最大的一群（91 家）。對不上的話那一群永遠是「—」。
+    eq("生技醫療業 → 生技醫療（差一個「業」字）", mp.get("生技醫療業"), "生技醫療")
+    # 「電子工業」是合成指數，上櫃的產業別裡沒有這一類
+    eq("電子工業沒有被任何產業佔走", "電子工業" in mp.values(), False)
+    for miss in ("塑膠工業", "油電燃氣業", "農業科技", "運動休閒",
+                 "金融業", "電器電纜", "食品工業"):
+        eq("%s 配不到（櫃買真的沒發這一類）" % miss, miss in mp, False)
+
+
+def test_tpex_index_pct():
+    """history.json 裡的櫃買指數（_TPEX）。build_history.py 自己解一次 sectinx。
+
+    突變測試 ㊽ 抓到的：這一段原本完全沒有測試，把它的日期核對整段拿掉，
+    193 項照樣全綠。
+    """
+    import datetime
+    day = datetime.date(2026, 12, 23)
+    old_post = bh.post_form
+    try:
+        bh.post_form = lambda url, fields: sectinx(tpex_rows())
+        # 漲跌是點數：-14.07 ÷ (289.94 + 14.07) = -4.63%
+        eq("櫃買指數的漲跌%", bh.tpex_index_pct(day), -4.63)
+
+        # **回應標的日期跟要的不一樣 → None**（空日期時伺服器就是這樣回今天的）
+        bh.post_form = lambda url, fields: sectinx(tpex_rows(), date="115/10/01")
+        eq("回應標的是別天 → None", bh.tpex_index_pct(day), None)
+
+        bh.post_form = lambda url, fields: sectinx(tpex_rows(), stat="參數輸入錯誤")
+        eq("stat 不是 ok → None", bh.tpex_index_pct(day), None)
+
+        # 民國年要對（115 不是 114，也不是 116）
+        bh.post_form = lambda url, fields: sectinx(tpex_rows(), date="114/12/23")
+        eq("民國年差一年 → None", bh.tpex_index_pct(day), None)
+
+        # 月、日要補零：1 月 5 日是 115/01/05，不是 115/1/5
+        bh.post_form = lambda url, fields: sectinx(tpex_rows(), date="115/1/5")
+        eq("月日沒補零 → None", bh.tpex_index_pct(datetime.date(2026, 1, 5)), None)
+        bh.post_form = lambda url, fields: sectinx(tpex_rows(), date="115/01/05")
+        eq("月日補零 → 解得開", bh.tpex_index_pct(datetime.date(2026, 1, 5)), -4.63)
+
+        # 那一天沒有櫃買指數這一列
+        bh.post_form = lambda url, fields: sectinx(tpex_rows()[:-1])
+        eq("回應裡沒有櫃買指數 → None", bh.tpex_index_pct(day), None)
+
+        # 欄位少了
+        bh.post_form = lambda url, fields: {"stat": "ok", "tables": [
+            {"date": "115/12/23", "fields": ["類股名稱", "收市"],
+             "data": [["櫃買指數", "289.94"]]}]}
+        eq("少了漲跌欄 → None", bh.tpex_index_pct(day), None)
+    finally:
+        bh.post_form = old_post
+
+
+def test_tpex_date_must_match():
+    """**送出的日期一定要 YYYY/MM/DD，而且要核對回應自己標的日期。**
+
+    實測三支端點對 `20261001` 的反應不一樣：
+
+        sectinx  → stat='參數輸入錯誤'      （老實報錯）
+        idxsm    → stat='參數輸入錯誤'      （老實報錯）
+        inx      → stat='ok'，給最新一個月  ← **錯了卻看起來對**
+
+    而 sectinx 對**空日期**不報錯，直接回今天的。所以不管哪一支，
+    都只能靠「核對回應自己標的日期」才安全。
+    """
+    good = sectinx(tpex_rows())
+    s, t = bm.parse_tpex_sectors(good, "2026-12-23")
+    ok("日期對得上 → 解得開", s is not None and t is not None)
+
+    # 伺服器安靜地回了別天的（空日期就是這個情況）
+    s2, _ = bm.parse_tpex_sectors(sectinx(tpex_rows(), date="115/12/23"), "2026-10-01")
+    eq("回應標的是 12/23、要的是 10/01 → 擋下來", s2, None)
+    blk2, _ = bm.tpex_block(sectinx(tpex_rows(), date="115/12/23"), "2026-10-01", OTC_INDS)
+    eq("tpex_block 也擋（ok=False）", blk2["ok"], False)
+
+    # 伺服器老實報錯
+    s3, _ = bm.parse_tpex_sectors(
+        {"stat": "參數輸入錯誤"}, "2026-10-01")
+    eq("stat 不是 ok → 擋下來", s3, None)
+    s4, _ = bm.parse_tpex_sectors(sectinx(tpex_rows(), stat="參數輸入錯誤"), "2026-12-23")
+    eq("stat 不是 ok 時，就算有資料也不收", s4, None)
+
+    # 民國年換算不可以算錯
+    eq("2026-12-23 → 115/12/23", bm.iso_to_roc("2026-12-23"), "115/12/23")
+    eq("2026-01-05 → 115/01/05（月日要補零）", bm.iso_to_roc("2026-01-05"), "115/01/05")
+
+
+def test_tpex_degrades_not_aborts():
+    """上櫃類指數是加分項：**壞掉要降級，不可以讓整個 build 掛掉**。
+
+    掛掉的話收盤價與整份 market.json 都跟著不更新，代價遠大於少一欄。
+    但降級**不能只是讓那一欄變「—」**——那跟「這個產業本來就沒有指數」
+    長得一模一樣。所以要有 ok 這個旗標，讓頁面說得出是哪一種。
+    """
+    cases = [
+        ("空的 tables", {"stat": "ok", "tables": []}),
+        ("data 是空陣列", sectinx([])),
+        ("只有 5 個產業（少一大半）",
+         sectinx([("測試%d" % i, "100", "1") for i in range(5)]
+                 + [("櫃買指數", "300", "-1")])),
+        # ⚠️ 這裡一定要用**真的對得上的** 22 個產業名，只拿掉櫃買指數那一列。
+        # 第一版用「測試N」當名字，對照率是 0，會先被對照率那道擋下來——
+        # 「一定要有櫃買指數」那道完全沒被測到（突變測試 ㊹ 抓到的）。
+        ("有 22 檔對得上、但沒有櫃買指數", sectinx(tpex_rows()[:-1])),
+        ("tables[0] 不是 dict", {"stat": "ok", "tables": ["壞掉"]}),
+        ("整個回應是 None", None),
+        ("沒有 stat 這個鍵",
+         {"tables": sectinx(tpex_rows())["tables"]}),
+    ]
+    for name, payload in cases:
+        blk, tp = bm.tpex_block(payload, "2026-12-23", OTC_INDS)
+        eq("%s → ok=False（不是中止）" % name, blk["ok"], False)
+        eq("%s → 櫃買指數也是 None" % name, tp, None)
+        eq("%s → sectorOf 是空的（不要半套）" % name, blk["sectorOf"], {})
+
+    # 名稱大改、對照率掉下來 → 整塊丟掉。對上的那一半**不保證配對正確**
+    #（改名常常是合併或拆分），寧可標成沒有，也不要顯示可能配錯的官方數字。
+    renamed = [("半導體業", "100", "1"), ("光電業", "100", "1")]
+    renamed += [("新名字%d" % i, "100", "1") for i in range(20)]
+    renamed.append(("櫃買指數", "300", "-1"))
+    blk, _ = bm.tpex_block(sectinx(renamed), "2026-12-23", OTC_INDS)
+    eq("只對上 2 個產業 → 整塊標成沒有", blk["ok"], False)
+
+    # 前收 ≤ 0 → chgPct 是 None，**不可以是無限大，也不可以是 0**
+    weird = [("怪怪業", "100.00", "100.00")] + tpex_rows()
+    s, _ = bm.parse_tpex_sectors(sectinx(weird), "2026-12-23")
+    got = [x for x in (s or []) if x["name"] == "怪怪業"]
+    eq("漲跌 == 收市（前收 0）→ chgPct 是 None", got[0]["chgPct"] if got else "缺", None)
+    eq("而且那一檔還留在清單裡", len(got), 1)
+
+
+def test_two_markets_never_share_one_table():
+    """**25 個產業名稱兩個市場都有，而兩邊的指數完全不同。**
+
+    共用一張對照表的實測後果是 25 個上櫃產業、823 檔股票靜默讀到上市的指數
+    ——不報錯、不是 None，就是顯示另一個市場的數字。跟產業代碼 17
+    （上市＝金融保險業／上櫃＝金融業）同一個坑。
+    """
+    both = ["半導體業", "電子零組件業", "生技醫療業", "光電業", "通信網路業"]
+    twse_sectors = ["%s類指數" % n.replace("業", "") for n in both]
+    twse_sectors += ["測試%d類指數" % i for i in range(30)]
+    twse_map = sector_quiet(both + ["測試%d" % i for i in range(30)], twse_sectors)
+    tpex_map = bm.sector_of(both, ["半導體業", "電子零組件業", "生技醫療",
+                                   "光電業", "通信網路業"], min_matched=None)
+
+    eq("上市的半導體業 → 上市的類指數", twse_map.get("半導體業"), "半導體類指數")
+    eq("上櫃的半導體業 → 上櫃自己的", tpex_map.get("半導體業"), "半導體業")
+    ok("兩張表的值完全不重疊",
+       not (set(twse_map.values()) & set(tpex_map.values())),
+       str(sorted(set(twse_map.values()) & set(tpex_map.values()))))
+    eq("上櫃的生技醫療業配到上櫃的（不是上市的生技醫療類指數）",
+       tpex_map.get("生技醫療業"), "生技醫療")
+
+
+def test_sector_of_stores_the_real_index_name():
+    """對照表存的一定要是**類指數自己的名字**，不是正規化之後的。
+
+    `officialPct()` 拿這個值去 `sectors[].name` 裡找，存正規化後的名字
+    （「半導體」而不是「半導體業」）會讓每一次查找都落空——那一欄會變成
+    全部「—」，而且不會有任何錯誤。
+
+    同時鎖住：上櫃那 21 個是靠現成的 norm() 對上的，其中只有「生技醫療業」
+    是靠去掉「業」字，其餘 20 個是完全比對——**所以不可以通則化成
+    「一律去掉業字」**，那會把完全比對的那 20 個打壞。
+    """
+    sects = ["半導體業", "光電業", "資訊服務業", "生技醫療"]
+    inds = ["半導體業", "光電業", "資訊服務業", "生技醫療業"]
+    mp = bm.sector_of(inds, sects, min_matched=None)
+    eq("四個全部對上", len(mp), 4)
+    eq("存的是類指數自己的名字，**帶著業字**", mp.get("半導體業"), "半導體業")
+    eq("光電業也是", mp.get("光電業"), "光電業")
+    eq("資訊服務業也是", mp.get("資訊服務業"), "資訊服務業")
+    eq("只有生技醫療那一個是去掉業字對上的", mp.get("生技醫療業"), "生技醫療")
+    ok("存進去的每一個值都真的在類指數清單裡",
+       all(v in sects for v in mp.values()),
+       str([v for v in mp.values() if v not in sects]))
+    # 上市那邊同理：存的是「半導體類指數」，不是「半導體」
+    tw = sector_quiet(["半導體業"] + ["測試%d" % i for i in range(30)],
+                      ["半導體類指數"] + ["測試%d類指數" % i for i in range(30)])
+    eq("上市存的是完整的類指數名", tw.get("半導體業"), "半導體類指數")
+    # min_matched=None 是「這裡不守門，呼叫端自己判斷」
+    eq("min_matched=None 時不中止", len(bm.sector_of(["半導體業"], ["半導體業"],
+                                                  min_matched=None)), 1)
 
 def run():
     test_num()
@@ -598,6 +860,12 @@ def run():
     test_day_parsing()
     test_twii()
     test_one_day_needs_both_markets()
+    test_tpex_sectors()
+    test_tpex_index_pct()
+    test_tpex_date_must_match()
+    test_tpex_degrades_not_aborts()
+    test_two_markets_never_share_one_table()
+    test_sector_of_stores_the_real_index_name()
 
     print("通過 %d 項" % passed)
     if failures:

@@ -29,7 +29,7 @@
 就整天跳過——不然同一個族群裡的上市成員比的是 A 日、上櫃成員比的是 B 日，
 平均出來的數字沒有意義。
 """
-import argparse, datetime, json, re, sys, time, urllib.request
+import argparse, datetime, json, re, sys, time, urllib.parse, urllib.request
 
 OUT = "docs/history.json"
 # 走勢圖要畫三個月 ＝ 約 60 個交易日。上限訂 70 是留一點餘裕，
@@ -41,6 +41,17 @@ SLEEP = 1.5          # 打官方站之間的間隔，回補時會打一百多次
 
 def fetch(url):
     req = urllib.request.Request(url, headers={"User-Agent": "implied-valuation-bot"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def post_form(url, fields):
+    """櫃買網站自己用的端點只吃 form-urlencoded（build_market.py 有一份一樣的）。"""
+    data = urllib.parse.urlencode(fields).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers={
+        "User-Agent": "implied-valuation-bot",
+        "Content-Type": "application/x-www-form-urlencoded",
+    })
     with urllib.request.urlopen(req, timeout=60) as r:
         return json.loads(r.read().decode("utf-8"))
 
@@ -63,6 +74,10 @@ def pct_of(close, change):
 
 
 TWII_KEY = "_TWII"      # 加權指數在 history.json 裡用的假代號
+TPEX_KEY = "_TPEX"      # 櫃買指數的假代號（上櫃族群要比的是它，不是加權指數）
+
+# 櫃買指數。跟 build_market.py 用同一支端點，理由見那邊的註解。
+URL_TPEX_SECTINX = "https://www.tpex.org.tw/www/zh-tw/indexInfo/sectinx"
 
 
 def mi_tables(payload, needle):
@@ -133,8 +148,60 @@ def twse_day(day):
     return out
 
 
+def tpex_index_pct(day):
+    """櫃買指數某一天的漲跌%。抓不到回 None（那天不畫這條 benchmark）。
+
+    ## 為什麼上櫃族群需要它
+
+    第一版只有加權指數，上櫃的族群只能跟它比——**比錯對象**。
+    櫃買指數跟加權指數不是同一回事（12-23 一個 −4.63%、一個 −2.16%）。
+
+    ## 為什麼用 sectinx 逐日抓，而不是 inx 月查詢
+
+    姊妹端點 `inx`（月查詢）一次給一整個月，回補只要 4 次請求、看起來划算，
+    但有兩個問題：
+
+      1. **`inx` 不檢查日期格式**。實測送 `20261001` 它回 `stat='ok'`，
+         直接給最新一個月——錯了卻看起來完全正常。`sectinx` 會回
+         `stat='參數輸入錯誤'`，老實得多。
+      2. 月查詢要自己處理「追加的那一天落在上個月」的邊界（每月第一個交易日
+         就會踩到）。逐日抓沒有這個邊界。
+
+    逐日的代價是回補多打 60 次、每天多打 1 次，換掉兩個會安靜出錯的地方，划算。
+
+    ## 回應自己標的日期一定要核對
+
+    date 送空字串時 `sectinx` 不報錯，直接回**今天**的。不核對的話，
+    那份資料會被當成你要的那一天寫進檔案。
+    """
+    payload = post_form(URL_TPEX_SECTINX,
+                        {"date": day.strftime("%Y/%m/%d"), "id": "", "response": "json"})
+    if str(payload.get("stat") or "").strip() != "ok":
+        return None
+    tables = payload.get("tables") or []
+    t = tables[0] if tables else None
+    if not isinstance(t, dict):
+        return None
+    want = "%d/%02d/%02d" % (day.year - 1911, day.month, day.day)
+    if str(t.get("date") or "").strip() != want:
+        return None
+    idx = {str(f).strip(): i for i, f in enumerate(t.get("fields") or [])}
+    if "類股名稱" not in idx or "收市" not in idx or "漲跌" not in idx:
+        return None
+    for r in t.get("data") or []:
+        if str(r[idx["類股名稱"]]).strip() != "櫃買指數":
+            continue
+        # 漲跌那一欄是**點數**，所以跟個股一樣用 pct_of 回推前收
+        return pct_of(to_float(r[idx["收市"]]), to_float(r[idx["漲跌"]]))
+    return None
+
+
 def tpex_day(day):
-    """上櫃某一天的 {代號: 漲跌%}。那一天沒有資料回 None。"""
+    """上櫃某一天的 {代號: 漲跌%}。那一天沒有資料回 None。
+
+    **櫃買指數不在這裡抓**，在 one_day()。這一支維持「一次請求、純解析」，
+    測試餵一份假回應就能驗完；混進第二次請求的話，測假資料時它會真的連網。
+    """
     url = ("https://www.tpex.org.tw/www/zh-tw/afterTrading/otc"
            "?date=%s&type=EW&response=json" % day.strftime("%Y/%m/%d"))
     payload = fetch(url)
@@ -175,6 +242,15 @@ def one_day(day, verbose=True):
         return None
     merged = dict(tw)
     merged.update(tp)
+    # 櫃買指數。**放在筆數檢查之後**，這樣它不會把 len(tp) 墊高一筆、
+    # 影響「這一天資料是不是殘缺」的判斷。抓不到就不放，那天的 benchmark
+    # 是 None，陣列長度仍然對齊（merge_into 會補 None）。
+    time.sleep(SLEEP)
+    ip = tpex_index_pct(day)
+    if ip is not None:
+        merged[TPEX_KEY] = ip
+    elif verbose:
+        print("  %s 沒抓到櫃買指數，那天不畫這條 benchmark" % day)
     return day.isoformat(), merged
 
 

@@ -17,7 +17,7 @@ build_prices.py 只管收盤價（docs/prices.json，既有的 app 與四套測�
   • 跟上一版比不能少太多（絕對下限擋不住「少了三成」）
   • 資料太舊就中止（資料源凍結會成功、不 commit、全綠，沒有人會發現）
 """
-import datetime, json, os, urllib.request
+import datetime, json, os, urllib.parse, urllib.request
 
 OUT_MARKET = "docs/market.json"
 OUT_INDICES = "docs/indices.json"
@@ -35,6 +35,20 @@ URL_TWSE_IND = "https://openapi.twse.com.tw/v1/opendata/t187ap03_L"
 URL_TPEX_IND = "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O"
 URL_TWSE_EPS = "https://openapi.twse.com.tw/v1/opendata/t187ap06_L_ci"
 URL_TPEX_EPS = "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap06_O_ci"
+
+# 上櫃的官方產業類指數。**這一支不在 OpenAPI 目錄裡**——那份目錄的 225 個端點
+# 全掃過，一支產業指數都沒有。它是櫃買網站自己用的端點，請求格式是攔截網頁
+# 送出的 XHR 得到的（form-urlencoded，date 要斜線格式，見 parse_tpex_sectors）。
+#
+# ## 一條教訓：猜端點名稱猜不到，不等於它不存在
+#
+# 前一版這裡寫死「上櫃完全沒有官方類指數」，依據是猜了四個端點名稱（全部 302
+# 回 HTML）。那是「猜不到」，不是「不存在」。正確的查法是從網站的選單一層層
+# 點下去、看它自己送什麼請求。
+URL_TPEX_SECTINX = "https://www.tpex.org.tw/www/zh-tw/indexInfo/sectinx"
+TPEX_INDEX_NAME = "櫃買指數"   # sectinx 回應的最後一列是指數本身，不是產業
+TPEX_SECT_MIN = 18     # 實測 22 個產業類指數。少一大半要當成格式變了
+TPEX_MATCH_MIN = 18    # 實測對上 21 個上櫃產業（28 個裡有 7 個櫃買沒發指數）
 
 # 每個來源的下限。取各來源實測值的七成左右（2026-12-22 實測）。
 MIN_ROWS = {
@@ -57,6 +71,104 @@ def fetch(url):
     req = urllib.request.Request(url, headers={"User-Agent": "implied-valuation-bot"})
     with urllib.request.urlopen(req, timeout=60) as r:
         return json.loads(r.read().decode("utf-8"))
+
+
+def post_form(url, fields):
+    """POST 一個 form-urlencoded 請求。櫃買網站自己用的端點只吃這一種。
+
+    **送 JSON body 不行**：會回 200、但完全忽略 date，直接給最新一期。
+    """
+    data = urllib.parse.urlencode(fields).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers={
+        "User-Agent": "implied-valuation-bot",
+        "Content-Type": "application/x-www-form-urlencoded",
+    })
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def iso_to_roc(date_iso):
+    """2026-12-23 → 115/12/23。sectinx 的回應用這個格式標日期。"""
+    y, m, d = str(date_iso).split("-")
+    return "%d/%s/%s" % (int(y) - 1911, m, d)
+
+
+def fetch_tpex_sectors(date_iso):
+    """抓某一天的上櫃官方產業類指數。
+
+    ## ⚠️ date 一定要是 'YYYY/MM/DD'（斜線）
+
+    實測三種寫法（2026-12-23）：
+
+        date=2026/10/01  → stat='ok'，表日期 115/10/01   ← 只有這個對
+        date=20261001    → stat='參數輸入錯誤'
+        date=2026-10-01  → stat='參數輸入錯誤'
+        date=（空字串）    → stat='ok'，表日期 115/12/23   ← **安靜地回今天**
+
+    所以 `sectinx` 這一支格式錯會老實報錯，**真正的無聲陷阱是空日期**：
+    它不報錯，直接給今天的，而那份資料會被當成你要的那一天寫進檔案。
+    姊妹端點 `inx`（build_history.py 用的）更糟——`20261001` 它也回 ok，
+    直接給最新一個月。所以**兩邊都一定要核對回應自己標的日期**。
+    """
+    y, m, d = str(date_iso).split("-")
+    return post_form(URL_TPEX_SECTINX,
+                     {"date": "%s/%s/%s" % (y, m, d), "id": "", "response": "json"})
+
+
+def parse_tpex_sectors(payload, want_date):
+    """sectinx 的回應 → (類指數清單, 櫃買指數)。解不出來一律回 (None, None)。
+
+    ## 漲跌那一欄是**點數**，不是百分比
+
+    上市的 MI_INDEX 直接給「漲跌百分比(%)」，櫃買這邊沒有，只有點數。
+    所以要自己回推前收：**漲跌% = 漲跌 ÷ (收市 − 漲跌)**。
+    除以收市（而不是前收）會得到一個很接近、但一直偏小的假值——
+    實測櫃買指數 12-23 是 −4.63%，除錯的話會變成 −4.85%，看起來毫無異狀。
+
+    已用獨立來源對撞：12-23 收市 289.94、漲跌 −14.07 → 推回前收 304.01，
+    跟 OpenAPI `/tpex_index` 的 12-22 收盤一字不差。
+
+    ## 回 (None, None) 而不是中止
+
+    這是加分項：抓不到就讓上櫃那一欄標示「今天沒抓到」，不值得讓收盤價與
+    整份 market.json 跟著不更新。中止留給頁面**已經依賴**的那些資料。
+    """
+    try:
+        if str(payload.get("stat") or "").strip() != "ok":
+            return None, None
+        tables = payload.get("tables") or []
+        t = tables[0] if tables else None
+        if not isinstance(t, dict):
+            return None, None
+        fields = [str(x).strip() for x in (t.get("fields") or [])]
+        for need in ("類股名稱", "收市", "漲跌"):
+            if need not in fields:
+                return None, None
+        # **核對伺服器自己標的日期**——date 格式送錯時它會安靜回最新一期
+        if str(t.get("date") or "").strip() != iso_to_roc(want_date):
+            return None, None
+        ic, iv, ig = fields.index("類股名稱"), fields.index("收市"), fields.index("漲跌")
+        sectors, tpex = [], None
+        for r in (t.get("data") or []):
+            name = str(r[ic]).strip()
+            close = num_or_none(r[iv])
+            chg = signed_or_none(r[ig])
+            if close is None or not name:
+                continue
+            prev = None if chg is None else close - chg
+            # 前收是 0 或負的 → 算不出百分比，留著這一檔、chgPct 設 None
+            pct = None if (chg is None or not prev or prev <= 0) else \
+                round(chg / prev * 100, 2)
+            row = {"name": name, "close": close, "chgPct": pct}
+            if name == TPEX_INDEX_NAME:
+                tpex = row
+            else:
+                sectors.append(row)
+        if len(sectors) < TPEX_SECT_MIN or tpex is None:
+            return None, None
+        return sectors, tpex
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+        return None, None
 
 
 def num_or_none(v):
@@ -235,19 +347,41 @@ def build_market(prices, twse_mi, tpex_pe, tpex_quotes,
     return {"asOf": as_of, "stocks": stocks}
 
 
-def sector_of(industries, sectors):
-    """上市產業別 → 官方類股指數 的對照表。
+def sector_of(industries, sectors, min_matched=30):
+    """產業別 → 官方類股指數 的對照表。上市與上櫃都走這一支。
 
     兩邊的命名規則不同（「半導體業」vs「半導體類指數」），所以用「去掉
     『類指數』『工業』『業』『類』之後比對」來配。**在建檔時就配好並守門**，
     不要讓頁面每次自己 munging 字串——那種東西會在命名微調時靜默配錯。
 
-    實測 2026-12-22：33 類上市產業配到 32 類。配不到的只有「存託憑證」
-    （它本來就沒有類指數）。而沒被配到的 5 檔類指數都是合成指數
+    `min_matched=None` 代表「這裡不守門，呼叫端自己判斷」——上櫃用這條路，
+    因為它要降級而不是中止（見 build_indices）。
+
+    ## ⚠️ 兩個市場一定要各建一張表，不可以共用
+
+    **25 個產業名稱兩個市場都有**（半導體業、電子零組件業、生技醫療業…），
+    而兩邊的指數完全不同。共用一張表（setdefault、上市先寫入）的實測後果是
+    **25 個上櫃產業、823 檔股票靜默讀到上市的指數**——不報錯、不是 None，
+    就是顯示另一個市場的數字。跟產業代碼 `17`（上市＝金融保險業／上櫃＝金融業）
+    同一個坑。
+
+    ## 實測對照率
+
+    上市（2026-12-22）：33 類產業配到 32 類。配不到的只有「存託憑證」
+    （它本來就沒有類指數）。沒被配到的 5 檔類指數都是合成指數
     （化學生技醫療、塑膠化工、機電、水泥窯製、電子工業），不對應單一產業。
 
-    **上櫃完全沒有官方類指數**（試過四個端點都回 HTML），所以上櫃的產業
-    在頁面上那一格要標「—」，絕不拿自己算的等權數字冒充官方。
+    上櫃（2026-12-23）：28 類產業配到 21 類，涵蓋 823/861 檔。
+    `norm()` 順便處理掉了兩件事，不必寫任何上櫃專用的規則：
+
+      • 指數叫「生技醫療」、我們叫「生技醫療業」——`norm()` 兩邊都變「生技醫療」。
+        **但不可以通則化成「一律去掉業字」**：半導體業、光電業、資訊服務業
+        在櫃買那邊的指數名就是帶「業」的，通則化會把已經對上的 20 個全部打壞。
+      • 「電子工業」是合成指數，而上櫃的產業別裡沒有這一類，所以它自動配不到
+        任何單一產業（`norm()` 後是「電子」，沒有產業對得上）。
+
+    配不到的 7 類是櫃買真的沒發指數：食品工業(11)、金融業(9)、運動休閒(8)、
+    農業科技(4)、塑膠工業(3)、油電燃氣業(2)、電器電纜(1)，共 38 檔。
     """
     def norm(x):
         return (x.replace("類指數", "").replace("工業", "")
@@ -260,17 +394,14 @@ def sector_of(industries, sectors):
         hit = by_norm.get(norm(ind))
         if hit:
             out[ind] = hit
-    if len(out) < 30:
+    if min_matched is not None and len(out) < min_matched:
         raise SystemExit("產業別只配到 %d 檔類指數（實測應有 32 檔），"
                          "命名規則可能變了，中止不寫檔" % len(out))
     return out
 
 
 def build_indices(twse_mi):
-    """官方類股指數與加權指數。**只有上市有**——上櫃找不到公開的類指數 API
-    （試過四個端點都回 HTML），所以上櫃的產業在頁面上那一格要標「—」，
-    絕不拿自己算的等權數字冒充官方。
-    """
+    """上市的官方類股指數與加權指數。上櫃的由 add_tpex_indices() 疊上去。"""
     idx, rows = mi_table(twse_mi, "價格指數")
     # 「漲跌(+/-)」也是必要的：**漲跌百分比那一欄只有絕對值，正負靠它**。
     # 不檢查的話，那一欄哪天不見，所有的跌幅會靜默變成漲幅——排行榜整個顛倒，
@@ -304,6 +435,32 @@ def build_indices(twse_mi):
     if len(sectors) < 30:
         raise SystemExit("只抓到 %d 檔類指數（實測應有 37 檔），中止不寫檔" % len(sectors))
     return {"twii": twii, "sectors": sectors}
+
+
+def tpex_block(payload, want_date, industries):
+    """sectinx 的回應 ＋ 上櫃產業清單 → (indices.json 的「上櫃」那一塊, 櫃買指數)。
+
+    **壞掉就降級，不中止**：回 `{"ok": False, ...}`。理由見 parse_tpex_sectors。
+
+    ## 為什麼對照率掉下來就整塊丟掉
+
+    櫃買如果改了類指數的名稱，`norm()` 會對上一部分、對不上一部分——
+    而對上的那一部分**不保證配對正確**（改名常常是合併或拆分）。
+    這種時候寧可整塊標成沒有，也不要顯示一半可能配錯的官方數字。
+
+    ## 為什麼 ok=False 不能只是讓那一欄變「—」
+
+    「—」跟「這個產業本來就沒有指數」長得一模一樣，使用者分不出是哪一種。
+    所以要有這個旗標，讓頁面說得出「今天沒有上櫃的官方類指數」。
+    """
+    none_block = {"ok": False, "sectors": [], "sectorOf": {}}
+    sectors, tpex = parse_tpex_sectors(payload, want_date)
+    if sectors is None:
+        return none_block, None
+    mp = sector_of(industries, [s["name"] for s in sectors], min_matched=None)
+    if len(mp) < TPEX_MATCH_MIN:
+        return none_block, None
+    return {"ok": True, "sectors": sectors, "sectorOf": mp}, tpex
 
 
 def build_eps(twse_eps, tpex_eps, previous):
@@ -389,17 +546,47 @@ def main():
         raise SystemExit("market 只剩 %d 檔，上一版是 %d 檔，視為異常，中止不寫檔"
                          % (len(market["stocks"]), len(prev)))
 
-    indices = build_indices(twse_mi)
+    twse = build_indices(twse_mi)
     listed_inds = sorted({v["ind"] for v in market["stocks"].values()
                           if v["ind"] and v["mkt"] == "上市"})
-    indices["sectorOf"] = sector_of(listed_inds,
-                                    [x["name"] for x in indices["sectors"]])
     date = sorted({v[2] for v in prices.values()})[-1]
     age = (datetime.date.today() - datetime.date.fromisoformat(date)).days
     if age > MAX_STALE_DAYS:
         raise SystemExit("收盤日期是 %s，距今 %d 天，資料源可能凍結了，中止不寫檔"
                          % (date, age))
-    indices["date"] = date
+
+    # 上櫃的官方類指數。**抓不到就降級、不中止**——它是加分項，不值得讓
+    # 收盤價與整份 market.json 跟著不更新。
+    otc_date = market["asOf"].get("上櫃")
+    otc_inds = sorted({v["ind"] for v in market["stocks"].values()
+                       if v["ind"] and v["mkt"] == "上櫃"})
+    otc, tpex = {"ok": False, "sectors": [], "sectorOf": {}}, None
+    if otc_date:
+        try:
+            otc, tpex = tpex_block(fetch_tpex_sectors(otc_date), otc_date, otc_inds)
+        except Exception as e:          # 網路、逾時、非 JSON——都只降級
+            print("上櫃類指數抓取失敗（%s），這一欄標成沒有" % type(e).__name__)
+    if not otc["ok"]:
+        print("上櫃類指數：這次沒有（日期 %s）" % otc_date)
+    else:
+        print("上櫃類指數：%d 檔，對照 %d 個產業"
+              % (len(otc["sectors"]), len(otc["sectorOf"])))
+
+    indices = {
+        "schema": 2,
+        # **這兩個日期要是類指數自己的基準日**，不是 prices.json 的。
+        # 上市類指數跟 market.json 的上市基準日同樣來自 MI_INDEX；
+        # 上櫃的是 sectinx 回應核對過的那一天。
+        # （build 27 這裡放的是 prices.json 的日期，單一個顯示用日期還看不出
+        #  差別，但分成兩個市場之後兩邊的意思就不一樣了。）
+        "date": {"上市": market["asOf"].get("上市"), "上櫃": otc_date},
+        "上市": {"ok": True, "sectors": twse["sectors"],
+                 "sectorOf": sector_of(listed_inds,
+                                       [x["name"] for x in twse["sectors"]])},
+        "上櫃": otc,
+        "twii": twse["twii"],
+        "tpex": tpex,
+    }
 
     eps, added = build_eps(sources["twse_eps"], sources["tpex_eps"], read_json(OUT_EPS))
 
@@ -413,9 +600,12 @@ def main():
     withrev = sum(1 for v in st.values() if v["revYoY"] is not None)
     print("寫出 %s：%d 檔（有本益比 %d、有產業 %d、有月營收年增 %d），基準日 %s"
           % (OUT_MARKET, len(st), withpe, withind, withrev, market["asOf"]))
-    print("寫出 %s：加權指數 %s、類指數 %d 檔、產業對照 %d 筆"
-          % (OUT_INDICES, indices["twii"]["chgPct"], len(indices["sectors"]),
-             len(indices["sectorOf"])))
+    print("寫出 %s：加權指數 %s、櫃買指數 %s、上市類指數 %d 檔（對照 %d）、"
+          "上櫃類指數 %d 檔（對照 %d）"
+          % (OUT_INDICES, indices["twii"]["chgPct"],
+             (tpex or {}).get("chgPct"),
+             len(indices["上市"]["sectors"]), len(indices["上市"]["sectorOf"]),
+             len(indices["上櫃"]["sectors"]), len(indices["上櫃"]["sectorOf"])))
     print("寫出 %s：%d 檔、這次新增 %d 筆季 EPS" % (OUT_EPS, len(eps), added))
 
 

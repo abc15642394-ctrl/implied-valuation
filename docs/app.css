@@ -1956,14 +1956,20 @@ button.nudge {
 .gp-chart { margin: 4px 0 8px; }
 .gp-svg { width: 100%; height: auto; }
 
-/* 六條線的顏色。--c-market／--c-mine 已經被走勢圖用掉了，
-   所以這裡自己開一組，而且要在淺色底上都看得清楚。 */
+/* 線的顏色。--c-market／--c-mine 已經被走勢圖用掉了，
+   所以這裡自己開一組，而且要在淺色底上都看得清楚。
+
+   **要八個，不是六個**：使用者最多挑 5 項，再加上加權指數與櫃買指數
+   兩條 benchmark，一張圖最多 7 條線。只有六色的話 pickColorIdx 會在
+   第 7 條繞回 c0，跟第 1 項撞色——兩條都在圖上，而且不會有任何錯誤。 */
 .c0 { color: #2563eb; }
 .c1 { color: #dc2626; }
 .c2 { color: #059669; }
 .c3 { color: #d97706; }
 .c4 { color: #7c3aed; }
 .c5 { color: #0891b2; }
+.c6 { color: #be185d; }
+.c7 { color: #4d7c0f; }
 
 .trend-svg .gp-line {
   fill: none;

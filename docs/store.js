@@ -1250,7 +1250,8 @@
   // 五個檔案都由 GitHub Actions 產生：
   //   market.json      {asOf:{上市,上櫃}, stocks:{代號:{pe, close, eps4q, revYoY, ind, mkt}}}
   //   history.json     {dates:[...60 個交易日...], pct:{代號:[每日漲跌%...]}}
-  //   indices.json     {date, twii, sectors:[37 檔類指數], sectorOf:{產業別:類指數}}
+  //   indices.json     {schema:2, date:{上市,上櫃}, 上市:{ok,sectors,sectorOf},
+  //                     上櫃:{同上}, twii, tpex}   ← 兩種形狀都吃，見 normIndices
   //   groups.json      {schemaVersion, groups:[{id, parent, name, members, note}]}
   //   eps-history.json {代號:{"115Q3": 累計EPS}}
   //
@@ -1270,6 +1271,48 @@
       .catch(function () { return null; });
   }
 
+  // indices.json 有兩種形狀，**兩種都要吃**。
+  //
+  //   schema 2（build 28 起）：{schema:2, date:{上市,上櫃}, 上市:{ok,sectors,sectorOf},
+  //                            上櫃:{...}, twii, tpex}
+  //   舊的（build 27）：       {date, twii, sectors, sectorOf}   ← 只有上市
+  //
+  // ## 為什麼一定要相容舊的
+  //
+  // 正式站的 indices.json 由每日排程覆寫，跟 app 的檔案**不是同一個時間點
+  // 更新**。只認新形狀的話，舊檔案會讓 `okI` 變成 false——而那不是「官方欄
+  // 變空」，是**整個族群頁顯示「資料還沒產生」**。反過來（舊 app 遇到新檔案）
+  // 也一樣。所以這裡把兩種都正規化成同一個內部形狀。
+  function normIndices(ix) {
+    if (!ix || typeof ix !== 'object' || !ix.twii) return null;
+    if (ix.schema >= 2) {
+      var listed = ix['上市'], otc = ix['上櫃'];
+      if (!listed || !Array.isArray(listed.sectors)) return null;
+      return {
+        twii: ix.twii,
+        tpex: ix.tpex || null,
+        byMkt: {
+          '上市': { ok: listed.ok !== false, sectors: listed.sectors,
+                    sectorOf: listed.sectorOf || {} },
+          '上櫃': (otc && Array.isArray(otc.sectors))
+            ? { ok: otc.ok === true, sectors: otc.sectors, sectorOf: otc.sectorOf || {} }
+            : { ok: false, sectors: [], sectorOf: {} }
+        }
+      };
+    }
+    if (!Array.isArray(ix.sectors)) return null;
+    return {
+      twii: ix.twii,
+      tpex: null,
+      byMkt: {
+        '上市': { ok: true, sectors: ix.sectors, sectorOf: ix.sectorOf || {} },
+        // 舊檔案沒有上櫃的官方指數，而那是「這份檔案沒有」而不是
+        // 「櫃買沒發布」——頁面要分得出來，所以 ok 是 false。
+        '上櫃': { ok: false, sectors: [], sectorOf: {} }
+      }
+    };
+  }
+
   function loadGroupData() {
     if (gdataPromise) return gdataPromise;
     gdataPromise = Promise.all([
@@ -1279,13 +1322,14 @@
       var m = a[0], h = a[1], ix = a[2], g = a[3], eh = a[4];
       var okM = m && m.stocks && typeof m.stocks === 'object';
       var okH = h && Array.isArray(h.dates) && h.dates.length && h.pct;
-      var okI = ix && ix.twii && Array.isArray(ix.sectors);
+      var ixn = normIndices(ix);
+      var okI = !!ixn;
       var okG = g && Array.isArray(g.groups);
       if (!okM || !okH || !okI || !okG) { gdata = null; return null; }
       gdata = {
         stocks: m.stocks, asOf: m.asOf || {},
         dates: h.dates, pct: h.pct,
-        twii: ix.twii, sectors: ix.sectors, sectorOf: ix.sectorOf || {},
+        twii: ixn.twii, tpex: ixn.tpex, byMkt: ixn.byMkt,
         groups: g.groups,
         eps: (eh && typeof eh === 'object' && !Array.isArray(eh)) ? eh : {}
       };
@@ -1400,31 +1444,65 @@
     return out;
   }
 
-  // 官方類股指數的漲跌%。**只有上市的產業別有**；
-  // 上櫃產業與主題族群沒有官方指數，回 null，頁面標「—」，
-  // 絕不拿自己算的等權數字冒充官方。
+  // 官方類股指數的漲跌%。上市與上櫃的產業別都有（build 28 起），
+  // 主題族群沒有——那是使用者自己圈的，回 null，頁面標「—」。
+  // **絕不拿自己算的等權數字冒充官方。**
+  //
+  // ## ⚠️ 兩個市場的對照表一定要分開查
+  //
+  // 25 個產業名稱兩個市場都有（半導體業、電子零組件業、生技醫療業…），
+  // 而兩邊的指數完全不同。查錯市場不會報錯、不會是 null，
+  // 就是靜默顯示另一個市場的數字。
   function officialPct(g) {
-    if (!gdata || !g || g.kind !== 'ind' || g.mkt !== '上市') return null;
-    var name = gdata.sectorOf[g.name];
+    if (!gdata || !g || g.kind !== 'ind') return null;
+    var blk = gdata.byMkt[g.mkt];
+    if (!blk || !blk.ok) return null;
+    var name = blk.sectorOf[g.name];
     if (!name) return null;
-    for (var i = 0; i < gdata.sectors.length; i++) {
-      if (gdata.sectors[i].name === name) {
-        var v = gdata.sectors[i].chgPct;
+    for (var i = 0; i < blk.sectors.length; i++) {
+      if (blk.sectors[i].name === name) {
+        var v = blk.sectors[i].chgPct;
         return (typeof v === 'number' && isFinite(v)) ? v : null;
       }
     }
     return null;
   }
 
+  // 那一格是「—」的時候，到底是哪一種「沒有」。頁面要說得出原因，
+  // 因為三種情況長得一模一樣。
+  function officialWhy(g) {
+    if (!gdata || !g) return 'none';
+    if (g.kind !== 'ind') return 'theme';         // 主題族群：自己圈的
+    var blk = gdata.byMkt[g.mkt];
+    if (!blk || !blk.ok) return 'unavailable';    // 這份檔案裡沒有這個市場的
+    return blk.sectorOf[g.name] ? 'ok' : 'nosector';  // 官方沒發這一類的指數
+  }
+
+  // 這個市場的官方類指數這次有沒有拿到。
+  function hasOfficial(mkt) {
+    return !!(gdata && gdata.byMkt[mkt] && gdata.byMkt[mkt].ok);
+  }
+
   // 排行榜一列。i 預設是最後一天（＝最近一個交易日）。
+  //
+  // ## ⚠️ official 只有最後一天才有值
+  //
+  // indices.json 只存**當天**的類指數，沒有歷史。所以問別天的排行榜時，
+  // official 必須是 null——第一版沒有這道守門，`groupRanking(0)` 的
+  // equal 是第 0 天的、official 卻是今天的，兩個數字並排在同一列，
+  // 看起來完全正常。頁面目前兩個呼叫點都沒帶 i，所以那是個還沒爆的雷。
   function groupRanking(i) {
     if (!gdata) return [];
-    var idx = (typeof i === 'number') ? i : gdata.dates.length - 1;
+    var last = gdata.dates.length - 1;
+    var idx = (typeof i === 'number') ? i : last;
+    var latest = idx === last;
     return groupList().map(function (g) {
       var e = equalAvg(g.members, idx);
       return { key: g.key, kind: g.kind, parent: g.parent, name: g.name,
                mkt: g.mkt, members: g.members, count: g.members.length,
-               used: e.used, equal: e.pct, official: officialPct(g) };
+               used: e.used, equal: e.pct,
+               official: latest ? officialPct(g) : null,
+               officialWhy: latest ? officialWhy(g) : 'notlatest' };
     });
   }
 
@@ -1452,6 +1530,16 @@
   function twiiSeries(from, to) { return cumSeries(TWII_KEY, from, to); }
   function hasTwiiSeries() {
     return !!(gdata && Array.isArray(gdata.pct[TWII_KEY]));
+  }
+
+  // 櫃買指數。上櫃的族群要比的是它，不是加權指數——兩者不是同一回事
+  //（12-23 一個 −4.63%、一個 −2.16%）。
+  // 跟 _TWII 一樣，history.json 裡沒有這個鍵時回空陣列、頁面不畫。
+  var TPEX_KEY = '_TPEX';
+
+  function tpexSeries(from, to) { return cumSeries(TPEX_KEY, from, to); }
+  function hasTpexSeries() {
+    return !!(gdata && Array.isArray(gdata.pct[TPEX_KEY]));
   }
 
   function latestEps(ticker) {
@@ -1547,10 +1635,14 @@
     groupSeries: groupSeries,
     groupList: groupList,
     officialPct: officialPct,
+    officialWhy: officialWhy,
+    hasOfficial: hasOfficial,
     groupRanking: groupRanking,
     unknownMembers: unknownMembers,
     twiiSeries: twiiSeries,
     hasTwiiSeries: hasTwiiSeries,
+    tpexSeries: tpexSeries,
+    hasTpexSeries: hasTpexSeries,
     latestEps: latestEps,
     closeOf: closeOf,
     hasCloses: hasCloses,

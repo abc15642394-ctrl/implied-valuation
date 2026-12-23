@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>隱含估值追蹤</title>
-<meta name="app-build" content="27">
+<meta name="app-build" content="28">
 <meta name="theme-color" content="#18202e">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
@@ -362,7 +362,7 @@
       <table class="sum-table rank-table">
         <thead><tr>
           <th>族群</th>
-          <th class="num" title="官方類股指數，市值加權。只有上市的產業別有。">官方</th>
+          <th class="num" title="官方類股指數，市值加權。上市 32 類、上櫃 21 類有；主題族群與官方沒發指數的產業標「—」，滑過去看原因。">官方</th>
           <th class="num" title="成員各自的漲跌幅取平均，每一家權重相同。">成員等權</th>
           <th class="num" title="名目家數／當天實際有成交的家數">家數</th>
         </tr></thead>
@@ -424,6 +424,7 @@
         </div>
         <button type="button" id="chartPlay" class="pill">播放</button>
         <label class="gp-chk"><input type="checkbox" id="chartTwii" checked> 疊上加權指數</label>
+        <label class="gp-chk"><input type="checkbox" id="chartTpex" checked> 疊上櫃買指數</label>
       </div>
       <div id="chartHost" class="gp-chart"></div>
       <label class="gp-progress">
