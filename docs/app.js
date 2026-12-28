@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  var BUILD = 29;           // 必須與 index.html 的 <meta name="app-build"> 一致
+  var BUILD = 30;           // 必須與 index.html 的 <meta name="app-build"> 一致
   var GAP_GOOD = -5;        // 落差 ≤ -5pp 視為市場低估
   var GAP_BAD = 5;          // 落差 ≥ +5pp 視為市場比我樂觀
   var TV_HEAVY = 60;        // 永續價值佔比 > 60% 要提醒
@@ -130,6 +130,35 @@
     }
 
     return out;
+  }
+
+  // 用「今天的收盤價 ＋ 某一個 EPS」反推市場隱含的 1-5 年成長率。
+  //
+  // **一律走 valuation.js**，這個專案只能有一份 DCF。
+  // EPS 缺、≤ 0（虧損）、或價格缺時 impliedCagr1_5 自己會回 status:'invalid'、
+  // cagr:null——所以這裡回 null，不會是 0、NaN 或 Infinity。
+  // 純計算在 store.js（那裡測得到；包在這支的 IIFE 裡測試碰不到）。
+  function impliedAt(price, eps, g610) {
+    return Store.impliedAtPrice(price, eps, g610);
+  }
+
+  // 成員表的隱含格。有值才給點，沒值就是「—」。
+  //
+  // **「—」有兩種原因**，所以 title 要說清楚：官方那一欄是「這一檔沒有
+  // 近四季 EPS，或者是虧損」（1531/2368 檔有 eps4q）；我的那一欄是
+  // 「你還沒估過這一檔」。兩個都顯示成「—」但意思完全不同。
+  function impliedCell(r, key) {
+    var v = r[key];
+    if (v === null) {
+      var why = key === 'impliedOfficial'
+        ? (r.eps4q === null ? '官方沒有這一檔的近四季 EPS' : '近四季 EPS 不是正數（虧損），反推不出成長率')
+        : (r.myEps === null ? '你還沒估過這一檔' : 'EPS 不是正數，反推不出成長率');
+      if (r.close === null) why = '今天沒有收盤價';
+      return '<span class="na" title="' + esc(why) + '">—</span>';
+    }
+    return '<button type="button" class="gp-link" data-implied="' + esc(r.ticker)
+      + '" data-which="' + esc(key) + '" title="點一下看明細，確認後才會存成今天的一筆">'
+      + esc(fmtPct(v)) + '</button>';
   }
 
   // 本益比＝現價 ÷ EPS。刻意不塞進 computeRecord——那支是 DCF，
@@ -1162,6 +1191,88 @@
     filters.text = ticker;
     $('filterText').value = ticker;
     setTab('summary');
+    render();
+  }
+
+  // ---- 成員表的隱含：點數字 → 看明細 → 確認才存 ----
+  //
+  // **刻意不是點一下就寫。** 官方那一欄用的是近四季已實現的 EPS，跟使用者
+  // 自己估的未來 EPS 是兩回事（2330 的 EPS ±20%，隱含就差 10 個百分點），
+  // 存進去之後兩種紀錄會躺在同一條走勢線上。所以要先看到是用什麼算的。
+  var pendingImplied = null;
+
+  function openImpliedConfirm(ticker, which) {
+    var d = gData();
+    if (!d) return;
+    var r = memberRow(ticker, d.dates.length - 1);
+    if (!r || r[which] === null) return;
+
+    var official = which === 'impliedOfficial';
+    var eps = official ? r.eps4q : r.myEps;
+    var st = settings();
+    var g610 = official ? st.defaultCagr6_10
+      : (function () {
+          var s2 = Store.findByTicker('TW', ticker);
+          var rec = s2 ? Store.latestPricedRecord(s2.id) : null;
+          return rec ? rec.cagr6_10 : st.defaultCagr6_10;
+        })();
+
+    pendingImplied = { ticker: ticker, name: r.name, price: r.close, eps: eps,
+                       g610: g610, implied: r[which], official: official };
+
+    $('impliedTitle').textContent = r.name + '（' + ticker + '）';
+    // ⚠️ **這裡是 innerHTML，所以每一段使用者/官方來的字都要 esc()。**
+    // 先前這裡是 textContent 卻寫了 markdown 的 ** **，星號原樣印在畫面上。
+    $('impliedHint').innerHTML = official
+      ? '用官方的近四季 EPS 算的。<strong>那是已經發生的四季合計，不是預估</strong>——'
+        + '它回答的是「照今天的價、用過去四季的獲利，市場在期待幾 %」。'
+      : '用你自己填的 EPS 算的，價格換成今天的收盤。';
+    $('impliedPrice').textContent = Store.closeDates().slice(-1)[0] + '　' + fmtNum(r.close);
+    $('impliedEpsLabel').textContent = official ? '官方近四季 EPS' : '我估的 EPS';
+    $('impliedEps').textContent = fmtNum(eps);
+    $('impliedValue').textContent = fmtPct(r[which]);
+    $('impliedAssume').textContent = '6-10 年 ' + fmtPct(g610)
+      + '、折現率 ' + fmtPct(st.discountRate)
+      + '、永續成長率 ' + fmtPct(st.perpetualGrowth) + '（跟著設定走）';
+    $('impliedModal').hidden = false;
+  }
+
+  function saveImplied() {
+    // **沒有按過確認就什麼都不做。** 這是這一塊唯一的寫入點。
+    if (!pendingImplied) return;
+    var p = pendingImplied;
+    pendingImplied = null;
+
+    // label 一定要填。紀錄只有一個 eps 欄，官方近四季與自己估的未來
+    // 混在同一條走勢線上會讓趨勢圖失真——要分得出來。
+    var label = p.official ? '官方近四季EPS' : '今日收盤重算';
+
+    // 手機是唯讀副本：寫進真實資料會被下一次「拉最新」靜默覆蓋掉。
+    // 跟快速估值走同一條路。
+    if (!Store.canPush() && Store.canPull()) {
+      Store.addToInbox({ ticker: p.ticker, name: p.name, price: p.price,
+                         eps: p.eps, myCagr1_5: null, cagr6_10: p.g610 });
+      closeAllModals();
+      alert('已存到這支手機的暫存區（' + Store.inbox().length + ' 筆）。\n\n'
+        + '沒有寫進追蹤清單，因為手機的資料會被下次「拉最新」覆蓋掉。回到電腦再正式建檔。');
+      return;
+    }
+
+    var existing = Store.findByTicker('TW', p.ticker);
+    var stock = Store.upsertStock({
+      ticker: p.ticker,
+      name: (existing && existing.name) || p.name || '',
+      market: 'TW',
+      status: (existing && existing.status) || 'watch',
+      tags: (existing && existing.tags) || [],
+      currentPrice: p.price
+    });
+    Store.addRecord(stock.id, {
+      date: Store.today(), label: label,
+      price: p.price, eps: p.eps, myCagr1_5: null,
+      cagr6_10: p.g610, note: ''
+    });
+    closeAllModals();
     render();
   }
 
@@ -2351,17 +2462,31 @@
     var c = Store.closeOf(code);
     var st = Store.findByTicker('TW', code);
     var rec = st ? Store.latestPricedRecord(st.id) : null;
-    var comp = rec ? computeRecord(rec, settings()) : null;
+    var close = (typeof m.close === 'number') ? m.close : (c ? c.price : null);
+
+    // **落差改用今天的收盤價**（build 30）。先前這裡是 computeRecord(rec, settings())
+    // ——沒有傳 priceOverride，所以用的是那筆紀錄的「當時股價」。
+    // 整頁其他欄都是今天的，只有這一欄是舊的，兩個數字擺在一起會誤導。
+    var comp = rec ? computeRecord(rec, settings(), close === null ? undefined : close) : null;
+
+    var eps4q = (typeof m.eps4q === 'number') ? m.eps4q : null;
+    var myEps = rec ? rec.eps : null;
     return {
       ticker: code,
       name: (c && c.name) || (st && st.name) || '—',
       mkt: m.mkt || null,
-      close: (typeof m.close === 'number' ? m.close : (c ? c.price : null)),
+      close: close,
       pct: Store.pctAt(code, lastIdx),
-      eps4q: (typeof m.eps4q === 'number') ? m.eps4q : null,
+      eps4q: eps4q,
       pe: (typeof m.pe === 'number') ? m.pe : null,
       revYoY: (typeof m.revYoY === 'number') ? m.revYoY : null,
-      myEps: rec ? rec.eps : null,
+      myEps: myEps,
+      // 兩欄並列，**用同一個收盤價、不同的 EPS**。
+      // 官方那一欄用設定裡的 6-10 年預設；我的那一欄用該筆紀錄自己的。
+      // EPS 差一點點隱含就差很多（2330 的 EPS ±20% → 隱含 +8.1% 到 +18.2%），
+      // 所以兩欄一定要標清楚誰是誰，絕不可以混成一欄。
+      impliedOfficial: impliedAt(close, eps4q, settings().defaultCagr6_10),
+      impliedMine: rec ? impliedAt(close, myEps, rec.cagr6_10) : null,
       gap: (comp && comp.gap !== null && isFinite(comp.gap)) ? comp.gap : null,
       stockId: st ? st.id : null
     };
@@ -2416,6 +2541,8 @@
         + td('pe', '本益比', r.pe === null ? '—' : fmtNum(r.pe), 'num')
         + td('revYoY', '月營收年增', r.revYoY === null ? '—' : deltaSpan(r.revYoY), 'num')
         + td('myEps', '我估的EPS', r.myEps === null ? '—' : fmtNum(r.myEps), 'num')
+        + td('impliedOfficial', '官方隱含', impliedCell(r, 'impliedOfficial'), 'num')
+        + td('impliedMine', '我的隱含', impliedCell(r, 'impliedMine'), 'num')
         + td('gap', '落差', r.gap === null ? '—' : gapSpan(r.gap), 'num')
         + td('quick', '', '<button type="button" class="pill ghost sm" data-gquick="'
             + esc(r.ticker) + '">估一下</button>')
@@ -2761,6 +2888,12 @@
         var cl = Store.closeOf(code);
         addPick({ type: 'stock', key: code, label: (cl && cl.name) || code });
         renderChart(); return;
+      }
+
+      var imp = t.closest('[data-implied]');
+      if (imp) {
+        openImpliedConfirm(imp.dataset.implied, imp.dataset.which);
+        return;
       }
 
       var quick = t.closest('[data-gquick]');
@@ -3524,6 +3657,7 @@
       if (c) { $('quickPrice').value = c.price; recalcQuick(); }
     });
     $('quickSave').addEventListener('click', saveQuick);
+    $('impliedSave').addEventListener('click', saveImplied);
 
     $('inboxList').addEventListener('click', function (e) {
       var b = e.target.closest('[data-inbox-del]');

@@ -732,6 +732,145 @@ async function testStaleWarning() {
   eq('族群資料比收盤價新 → 不報', ahead.staleWarning(), null);
 }
 
+// ---- 11. 成員表的兩欄隱含（build 30）----
+
+async function testImpliedAtPrice() {
+  // 使用者要「照今天的收盤價、對照 EPS，算今天的隱含」。兩欄並列：
+  // 官方近四季 EPS 一欄、自己填的 EPS 一欄。**同一個價、不同的 EPS。**
+  //
+  // EPS 差一點隱含就差很多（2330 收盤 2120、eps4q 98.24 → +12.6%；
+  // EPS ±20% → +8.1% 與 +18.2%），所以這一支的守門不能鬆。
+  const S = await withCloses();
+  const V = (() => {
+    // 直接拿同一份 valuation.js 當對照組，確認 store 沒有自己另算一套
+    const ctx = { window: {}, Math, isFinite, JSON };
+    vm.runInNewContext(read('docs/valuation.js'), ctx);
+    return ctx.window.Valuation;
+  })();
+  const st = S.getState().settings;
+
+  // ① 跟 valuation.js 直接算的結果一致（不可以自己寫第二份 DCF）
+  for (const [price, eps, g610] of [[2120, 98.24, 5], [223, 16.53, 5],
+                                    [3475, 62.16, 8], [58.3, 2.64, 0]]) {
+    const want = V.impliedCagr1_5(price, eps, g610 / 100,
+      st.discountRate / 100, st.perpetualGrowth / 100);
+    eq(`price=${price} eps=${eps} g610=${g610}% 跟 valuation.js 一致`,
+      S.impliedAtPrice(price, eps, g610),
+      want.status === 'ok' ? want.cagr * 100 : null);
+  }
+
+  // ② 已知值對撞（2026-12-28 的台積電）。**寫死數字是刻意的**：
+  //    這四個基準數字動到就是整個 app 算錯，跟 test_store 的基準同一個用意。
+  near('2330 收盤 2120、近四季 EPS 98.24 → 隱含約 +12.6%',
+    S.impliedAtPrice(2120, 98.24, 5), 12.6, 0.1);
+  near('EPS +20%（117.89）→ 隱含掉到約 +8.1%',
+    S.impliedAtPrice(2120, 117.89, 5), 8.1, 0.1);
+  near('EPS −20%（78.59）→ 隱含升到約 +18.2%',
+    S.impliedAtPrice(2120, 78.59, 5), 18.2, 0.1);
+  ok('**EPS 差兩成，隱含差 10 個百分點**——所以兩欄絕不可以混成一欄',
+    Math.abs(S.impliedAtPrice(2120, 78.59, 5) - S.impliedAtPrice(2120, 117.89, 5)) > 9);
+
+  // ③ 算不出來的時候要回 null。**不是 0、不是 NaN、不是 Infinity。**
+  //    本益比 ≤ 0 相除得到無限大是這個專案的舊傷。
+  for (const [name, price, eps] of [
+    ['EPS 是 null（官方沒給，837/2368 檔）', 2120, null],
+    ['EPS 是 0', 2120, 0],
+    ['EPS 是負的（虧損）', 2120, -3.5],
+    ['收盤價是 null（那天沒成交）', null, 98.24],
+    ['收盤價是 0', 0, 98.24],
+    ['EPS 是 NaN', 2120, NaN],
+    ['收盤價是 Infinity', Infinity, 98.24],
+    ['EPS 是字串', 2120, '98.24'],
+    ['收盤價是 undefined', undefined, 98.24]
+  ]) {
+    const got = S.impliedAtPrice(price, eps, 5);
+    eq(`${name} → null`, got, null);
+  }
+  const all = [[2120, null], [2120, 0], [2120, -3.5], [null, 98.24]]
+    .map(([p, e]) => S.impliedAtPrice(p, e, 5));
+  ok('沒有任何一個是 0 或非有限數',
+    all.every((x) => x === null), JSON.stringify(all));
+
+  // ④ 6-10 年成長率真的有用到（官方欄吃設定預設、我的欄吃紀錄自己的）
+  ok('6-10 年成長率不同 → 隱含不同',
+    S.impliedAtPrice(2120, 98.24, 5) !== S.impliedAtPrice(2120, 98.24, 15));
+  eq('g610 沒給當 0', S.impliedAtPrice(2120, 98.24, undefined),
+    S.impliedAtPrice(2120, 98.24, 0));
+}
+
+// ---- 12. 成員表的接線（原始碼層；沒有 DOM 測不到行為）----
+
+function testMemberColumns() {
+  const app = read('docs/app.js');
+  const css = read('docs/app.css');
+  const html = read('docs/index.html');
+
+  ok('有官方隱含那一欄', app.includes("td('impliedOfficial', '官方隱含'"));
+  ok('有我的隱含那一欄', app.includes("td('impliedMine', '我的隱含'"));
+  ok('表頭兩欄都能排序',
+    html.includes('data-msort="impliedOfficial"') && html.includes('data-msort="impliedMine"'));
+
+  // **落差欄要改用今天的收盤價。** 先前是 computeRecord(rec, settings())
+  // ——沒傳 priceOverride，用的是那筆紀錄的「當時股價」，而整頁其他欄
+  // 都是今天的。兩個數字擺在一起會誤導。
+  ok('落差用今天的收盤價算（有傳第三個參數）',
+    app.includes('computeRecord(rec, settings(), close === null ? undefined : close)'));
+  ok('不再有「不傳 priceOverride」的那個呼叫',
+    !app.includes('var comp = rec ? computeRecord(rec, settings()) : null;'));
+
+  // **不可以自己寫第二份 DCF。**
+  ok('app.js 的 impliedAt 只是委派給 store',
+    app.includes('return Store.impliedAtPrice(price, eps, g610);'));
+  // 既有的兩處：computeRecord（吃 record 的那支）與主計算器。
+  // **build 30 不可以再多一處**——新的兩欄要走 Store.impliedAtPrice。
+  const dcfInApp = (app.match(/Valuation\.impliedCagr1_5/g) || []).length;
+  eq('app.js 直接呼叫 impliedCagr1_5 的地方維持兩處（沒有新增第三份 DCF）',
+    dcfInApp, 2);
+  const dcfInStore = (read('docs/store.js').match(/Valuation\.impliedCagr1_5/g) || []).length;
+  eq('store.js 只有 impliedAtPrice 一處', dcfInStore, 1);
+
+  // ≤830px 是卡片版面，**沒設 order 的格子會拿到預設 order:0，排到代號前面**
+  //（build 26 的真缺陷就是這樣活下來的）。
+  for (const col of ['impliedOfficial', 'impliedMine']) {
+    const m = css.match(new RegExp(`td\\[data-mcol="${col}"\\]\\s*\\{\\s*order:\\s*(\\d+)`));
+    ok(`${col} 有設 order`, m !== null, '手機卡片會排到代號前面');
+  }
+  const orders = ['ticker', 'pct', 'name', 'close', 'pe', 'eps4q', 'revYoY', 'myEps',
+    'impliedOfficial', 'impliedMine', 'gap', 'mkt', 'quick'].map((c) => {
+    const m = css.match(new RegExp(`member-table tbody td\\[data-mcol="${c}"\\][^}]*order:\\s*(\\d+)`));
+    return m ? Number(m[1]) : null;
+  });
+  ok('每一欄都有 order', orders.every((x) => x !== null), JSON.stringify(orders));
+  ok('order 不重複', new Set(orders).size === orders.length, JSON.stringify(orders));
+
+  // **textContent 不吃 markdown。** 這一包真的犯過：說明文字用 textContent
+  // 卻寫了 ** **，兩個星號原樣印在畫面上。整支掃一遍，不只掃這一塊。
+  const badMd = [];
+  const re = /\$\('([A-Za-z0-9_]+)'\)\.textContent\s*=\s*([\s\S]{0,400}?);\n/g;
+  let mm;
+  while ((mm = re.exec(app)) !== null) {
+    // 只看字串字面量裡的星號，變數接進來的不算
+    const lits = mm[2].match(/'[^']*'/g) || [];
+    if (lits.some((L) => L.includes('**'))) badMd.push(mm[1]);
+  }
+  ok('沒有任何 textContent 指派在字串裡寫 markdown 的 **', badMd.length === 0,
+    badMd.join('、'));
+  ok('impliedHint 改用 innerHTML（固定字串，沒有插入任何資料）',
+    app.includes("$('impliedHint').innerHTML = official"));
+  ok('帶了官方名稱的標題仍然是 textContent（不可以是 innerHTML）',
+    app.includes("$('impliedTitle').textContent = r.name + '（' + ticker + '）';"));
+
+  // 確認視窗：**不按確認不可以寫入**
+  ok('有確認視窗', html.includes('id="impliedModal"'));
+  ok('寫入只有一個入口（saveImplied）', app.includes('function saveImplied()'));
+  ok('沒有按過確認就什麼都不做', app.includes('if (!pendingImplied) return;'));
+  ok('存進去一定有 label（兩種紀錄要分得出來）',
+    app.includes("var label = p.official ? '官方近四季EPS' : '今日收盤重算';")
+    && app.includes('date: Store.today(), label: label,'));
+  // 手機是唯讀副本，寫真實資料會被下次「拉最新」靜默覆蓋
+  ok('手機走暫存區那條路', app.includes('if (!Store.canPush() && Store.canPull()) {\n      Store.addToInbox({ ticker: p.ticker'));
+}
+
 async function run() {
   await testLoad();
   await testPctAt();
@@ -748,6 +887,8 @@ async function run() {
   await testTpexSeries();
   await testBeforeLoad();
   await testStaleWarning();
+  await testImpliedAtPrice();
+  testMemberColumns();
   testRealFiles();
 
   console.log(`通過 ${passed} 項`);

@@ -12,23 +12,25 @@
 
 ## 1. 目前狀態（更新日期：2026-12-29）
 
-- **版本**：**build 29**。三處版本號同步（`index.html` 的 `app-build`、`app.js` 的
-  `BUILD`、`sw.js` 的 `CACHE`）皆為 28。
+- **版本**：**build 30**。三處版本號同步（`index.html` 的 `app-build`、`app.js` 的
+  `BUILD`、`sw.js` 的 `CACHE`）皆為 30。
   中間經過：build 19（修 gist 推送不帶 `lastPushAt`）、build 20（補 `navigator.share`）、
   build 21（抓昨收）、build 22（LINE 直達）、build 23（收盤通知）、
   build 24（修 build 23 的十件事）、build 25（修 build 24 的三件事＋補 matchTickers 的測試）、
   build 26（通知端到端通了之後逐字檢查三輪，找到 22 件並全部修掉）、
   build 27（第七包：族群排行榜。四個分頁、五個新資料檔、兩套新測試）、
-  **build 28（補上櫃的官方產業類指數＋櫃買指數 benchmark）**。
+  build 28（補上櫃的官方產業類指數＋櫃買指數 benchmark）、
+  build 29（排程改三個時段＋資料落差在 app 上顯示）、
+  **build 30（族群頁成員表加「官方隱含」「我的隱含」兩欄）**。
 - **網址**：https://abc15642394-ctrl.github.io/implied-valuation/（public repo，Pages 根目錄 `docs/`）
-- **技術**：無建置流程的 vanilla JS，三個 IIFE 依序載入：`valuation.js`（兩段式 DCF，100 行、從未改過）→ `store.js`（localStorage，資料 key `iv-calc-v1`，`schemaVersion: 2`；**1714 行**）→ `app.js`（UI，**3755 行**）。
-  `app.css` 2130 行、`index.html` 670 行、`sw.js` 181 行。
+- **技術**：無建置流程的 vanilla JS，三個 IIFE 依序載入：`valuation.js`（兩段式 DCF，100 行、從未改過）→ `store.js`（localStorage，資料 key `iv-calc-v1`，`schemaVersion: 2`；**1741 行**）→ `app.js`（UI，**3889 行**）。
+  `app.css` 2132 行、`index.html` 690 行、`sw.js` 181 行。
   另有 `.github/scripts/`：`build_prices.py`（311 行，抓收盤）、`build_market.py`（665 行，
   本益比／EPS／月營收／產業別／**兩個市場的類股指數**）、`build_history.py`（402 行，
   每日漲跌幅＋兩個指數）、`notify.mjs`（發通知），以及**六套測試**：
-  `test_notify.mjs`（293 項）／`test_market.py`（243 項）／`test_groups.mjs`（174 項）／
+  `test_notify.mjs`（293 項）／`test_market.py`（243 項）／`test_groups.mjs`（214 項）／
   `test_store.mjs`（126 項）／`test_match.mjs`（78 項）／`test_prices.py`（97 項）。
-  合計 **1011 項**，每一條都做過突變測試。
+  合計 **1051 項**，每一條都做過突變測試。
   唯一的執行期依賴是 `web-push@3.6.7`，只有 Actions 的通知腳本用到。
 - **四個分頁**：追蹤清單／隱含總表／AI insight／**族群**（build 27 新增）。
 - **`docs/` 底下的資料檔**（全部由 Actions 每個交易日重建）：
@@ -267,8 +269,8 @@ gist 的內容是檔案，壞成什麼樣都有可能。修法是只在它是數
 第三輪就是讀那五個的 diff 才抓到的。檔案清單是從 commit `6db2ab0` 核對的。）
 
 **測試（build 23 起逐包累積，目前六套）**：`test_notify.mjs` 293 項、
-`test_market.py` 243 項、`test_groups.mjs` 174 項、`test_store.mjs` 126 項、
-`test_match.mjs` 78 項、`test_prices.py` 97 項，合計 **1011 項**。
+`test_market.py` 243 項、`test_groups.mjs` 214 項、`test_store.mjs` 126 項、
+`test_match.mjs` 78 項、`test_prices.py` 97 項，合計 **1051 項**。
 （build 26 時是四套 500 項；第 7 包新增 `test_market.py` 與 `test_groups.mjs`，
 並擴充了 `test_store.mjs` 與 `test_match.mjs`。）
 都不裝東西、不碰網路、不需要 secret，workflow 最後一步會跑。
@@ -498,6 +500,23 @@ LINE 訊息比對的四個守門規則、斷言不可以依賴「某一檔今天
   測試照樣全綠，而總數停在 159 沒動。是看了總數才發現的。
   **新增測試函式之後要核對總數有沒有變**，不能只看「全部通過」。
 
+40. **❌ 「斷言紅了就代表它有牙齒」**（2026-12-29，build 30）→ 做突變測試時
+  把 `return (res.status === 'ok' && ...)` 改成 `return (true`，測試確實紅了
+  ——**但紅的是語法錯誤，不是斷言**。括號被改壞，整支載入就掛。
+  **突變之後要先 `node --check`**，確認那是個語法正確的程式，紅的才算數。
+  重做一個合法的突變後才發現：那幾條「EPS ≤ 0 → null」的斷言，
+  **單獨拔掉 store 的 `eps <= 0` 是綠的，單獨拔掉 `valuation.js` 自己的守門也是綠的**
+  ——要兩層同時破壞才會紅。斷言有牙齒，但承重的是 `status === 'ok'` 那一層，
+  不是看起來最像守門的那一行。已把這段實測寫進 `store.js` 的註解，
+  免得後人以為刪掉那個早退沒差。
+
+41. **❌ 「`textContent` 會吃 markdown」**（2026-12-29，build 30）→ 確認視窗的說明
+  文字用 `textContent` 指派，字串裡卻寫了 `**粗體**`，**兩個星號原樣印在畫面上**。
+  測試全綠，是在瀏覽器實測時讀到 `textContent` 才發現的。
+  現在 `test_groups.mjs` 有一條**掃整支 `app.js`** 的斷言：任何
+  `$('x').textContent = '...**...'` 都會紅。改成 `innerHTML` 的那一處是固定字串、
+  沒有插入任何資料；帶了官方名稱的 `impliedTitle` 仍然是 `textContent`，不准改。
+
 ## 5. 待使用者回覆的問題
 
 **已完成（不再待回覆）**：
@@ -613,6 +632,23 @@ python3 .github/scripts/test_prices.py   #  97 項（build 26 新增）
 > 這一條現在由 `testMainCardColumns()` 自動擋。
 
 ## 更新紀錄
+
+- **2026-12-29：build 30——族群頁成員表加「官方隱含」「我的隱含」兩欄。**
+  使用者要「照今天的收盤價、對照 EPS，算今天的隱含」。官方近四季 EPS
+  （`market.json` 的 `eps4q`，1531/2368 檔有值）先前**只顯示、從來沒進過任何計算**，
+  現在拿它反推市場隱含的 1-5 年成長率，跟使用者自己估的 EPS 算出來的那一欄並列。
+  **兩欄用同一個收盤價、不同的 EPS**；不混成一欄，因為 EPS 差兩成隱含就差 10 個
+  百分點（2330 實測：+12.6% → EPS ±20% 變成 +8.1% 與 +18.2%）。
+  點數字會開確認視窗（顯示用什麼價、什麼 EPS、什麼假設算的），**按確認才寫入**，
+  存進去的紀錄 `label` 自動填「官方近四季EPS」或「今日收盤重算」——紀錄只有一個
+  `eps` 欄，兩種 EPS 混在同一條走勢線上會讓趨勢圖失真。
+  **順手修掉一個不一致**：成員表的「落差」欄先前是 `computeRecord(rec, settings())`，
+  沒傳 `priceOverride`，用的是那筆紀錄的「當時股價」——整頁其他欄都是今天的，
+  只有這一欄是舊的。實測差 4.12 個百分點。現在改用今天的收盤價。
+  純計算放在 `store.js` 的 `impliedAtPrice()`（不是 `app.js`），因為包在 `app.js`
+  的 IIFE 裡測試碰不到。**一律走 `valuation.js`，沒有第二份 DCF。**
+  測試 1011 → **1051 項**，14 次突變測試，其中 4 次抓到我自己的問題
+  （見下方第 40、41 課）。
 
 - **2026-12-29：build 29——排程改三個時段，資料落差改在 app 上顯示。**
   使用者發現頁面停在 12-24。查出兩件事：**12-28 的排程整天沒觸發**

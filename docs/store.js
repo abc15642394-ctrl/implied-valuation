@@ -1393,6 +1393,32 @@
     return { close: close, lagging: lagging };
   }
 
+  // 用「某一個價 ＋ 某一個 EPS」反推市場隱含的 1-5 年成長率（build 30）。
+  //
+  // **一律走 valuation.js**，這個專案只能有一份 DCF。
+  // 折現率與永續成長率跟著設定走，6-10 年由呼叫端給（官方那一欄用設定的
+  // 預設值，使用者自己那一欄用該筆紀錄的）。
+  //
+  // 回 null 的情況：價 ≤ 0、EPS ≤ 0（虧損）、不是有限數、或二分法收斂到
+  // 上下界（status 不是 'ok'）。**絕不會回 0、NaN 或 Infinity**——
+  // 本益比 ≤ 0 相除得到無限大是這個專案的舊傷。
+  //
+  // ⚠️ **承重的是 `status === 'ok'` 那一層，不是下面的 `eps <= 0`。**
+  // 突變測試實測：單獨拿掉 `eps <= 0` 測試照樣全綠（valuation.js 對
+  // eps ≤ 0 回 cagr:null / status:'invalid'，被 status 那一關攔下來）；
+  // 連 valuation.js 自己的守門一起拿掉也還是綠的（那時 status 會變成
+  // 'above'，一樣不是 'ok'）。**要兩層同時破壞才會紅。**
+  // 下面那個早退是看得懂的保險，不是唯一的防線——別以為刪掉它沒差。
+  function impliedAtPrice(price, eps, g610) {
+    if (typeof price !== 'number' || typeof eps !== 'number') return null;
+    if (!isFinite(price) || !isFinite(eps) || price <= 0 || eps <= 0) return null;
+    var st = state.settings;
+    var res = Valuation.impliedCagr1_5(
+      price, eps, (g610 || 0) / 100, st.discountRate / 100, st.perpetualGrowth / 100);
+    return (res.status === 'ok' && typeof res.cagr === 'number' && isFinite(res.cagr))
+      ? res.cagr * 100 : null;
+  }
+
   function hasGroupData() { return !!gdata; }
   function groupData() { return gdata; }
 
@@ -1693,6 +1719,7 @@
     officialWhy: officialWhy,
     hasOfficial: hasOfficial,
     staleWarning: staleWarning,
+    impliedAtPrice: impliedAtPrice,
     groupRanking: groupRanking,
     unknownMembers: unknownMembers,
     twiiSeries: twiiSeries,

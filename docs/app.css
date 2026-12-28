@@ -2102,10 +2102,12 @@ button.nudge {
   .member-table tbody td[data-mcol="eps4q"] { order: 6; }
   .member-table tbody td[data-mcol="revYoY"] { order: 7; }
   .member-table tbody td[data-mcol="myEps"] { order: 8; }
-  .member-table tbody td[data-mcol="gap"] { order: 9; }
-  .member-table tbody td[data-mcol="mkt"] { order: 10; }
+  .member-table tbody td[data-mcol="impliedOfficial"] { order: 9; }
+  .member-table tbody td[data-mcol="impliedMine"] { order: 10; }
+  .member-table tbody td[data-mcol="gap"] { order: 11; }
+  .member-table tbody td[data-mcol="mkt"] { order: 12; }
   .member-table tbody td[data-mcol="quick"] {
-    order: 11;
+    order: 13;
     grid-column: 1 / -1;
     justify-content: flex-end;
     padding-top: 6px;
