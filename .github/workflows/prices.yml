@@ -9,7 +9,22 @@ name: 每日收盤價
 # （細節見 .github/scripts/build_prices.py 的 SOURCES 註解）。
 on:
   schedule:
-    - cron: '0 10 * * 1-5'      # UTC，即台北時間平日 18:00
+    # **三個時段，不是為了跑三次，是為了有三次機會。**
+    #
+    # 實測 29 次排程觸發（2026-12-29 量的）：誤點中位數 9.6 小時、93% 超過
+    # 6 小時、最久 21.4 小時，而且 **2026-12-02 與 2026-12-28 整天沒觸發**。
+    # GitHub 官方文件寫明 schedule 在高載時會延遲，**佇列中的 run 可能被丟掉**，
+    # 並點名「每小時的開頭」是高載時段——所以三個都避開整點。
+    #
+    # ⚠️ **這不會變準時**，只是讓「整天沒跑」從一次機會變成三次。
+    # 台股 13:30 收盤，第一槽留三小時給官方發布。
+    #
+    # 多跑幾次沒有副作用：五個資料檔沒變就不 commit，build_history 會印
+    # 「沒有新的交易日可以追加」，通知會算出 0 則。2026-12-28 手動觸發
+    # （run 52341997855）實測過這三件事。
+    - cron: '29 8 * * 1-5'      # UTC → 台北 16:29（當天）
+    - cron: '43 12 * * 1-5'     # UTC → 台北 20:43（當天）
+    - cron: '11 16 * * 1-5'     # UTC → 台北 00:11（隔天）
   workflow_dispatch:
     inputs:
       test_push:
@@ -20,9 +35,13 @@ on:
 permissions:
   contents: write
 
+# **cancel-in-progress 必須是 false。**
+# 三個時段加上誤點會重疊，true 會讓後來的 run 殺掉正在跑的那一個——
+# 有可能剛好砍在 `git add` 與 `git push` 之間。改成排隊，冪等性會讓
+# 後面那個自然沒事可做。
 concurrency:
   group: prices
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -34,7 +53,15 @@ jobs:
       # 腳本只用標準函式庫，不裝任何東西。
       # 兩個來源都成功才會寫檔；任一失敗就整個 job 失敗，GitHub 會寄信，
       # 而 docs/prices.json 維持上一版不動。
+      # **id 是給下面四步的 if 用的。** build_prices 在「兩個市場的日期還沒
+      # 對齊」時會 exit 0、不寫檔，並輸出 ready=false——那不是失敗，是
+      # 「等下一槽」（cron 一天三次，第一槽台北 16:29 時上櫃可能還沒發布）。
+      #
+      # ⚠️ 後面四步**一定要跟著跳過**。不跳的話 build_market 會照樣抓它自己的
+      # MI_INDEX 新日期寫進 market.json，而 prices.json 還是舊的——正好做出
+      # 2026-12-24 那種「兩個分頁日期對不上」的落差，而且是我們自己造的。
       - name: 抓取並合併收盤價
+        id: prices
         run: python3 .github/scripts/build_prices.py
 
       # 通知要比較「前一次收盤 → 這一次收盤」才知道落差有沒有跨過門檻。
@@ -71,16 +98,19 @@ jobs:
       # 仍然看不出來——要讓它看得出來還得另外做。
       - name: 抓取族群頁的市場資料
         continue-on-error: true
+        if: steps.prices.outputs.ready != 'false'
         run: python3 .github/scripts/build_market.py
 
       - name: 追加今天的漲跌幅到歷史檔
         continue-on-error: true
+        if: steps.prices.outputs.ready != 'false'
         run: python3 .github/scripts/build_history.py
 
       # commit 範圍是五個資料檔，不只收盤價。
       # 用 `git diff --quiet --` 一次檢查全部：只要任何一個有變就 commit。
       # （`git add` 之後再 diff 是看不到東西的，所以順序不能換。）
       - name: 有變動才 commit
+        if: steps.prices.outputs.ready != 'false'
         run: |
           FILES="docs/prices.json docs/market.json docs/history.json docs/indices.json docs/eps-history.json"
           if git diff --quiet -- $FILES; then
@@ -109,6 +139,7 @@ jobs:
         run: npm ci --no-fund --no-audit
 
       - name: 送收盤通知
+        if: steps.prices.outputs.ready != 'false'
         env:
           GIST_ID: ${{ secrets.GIST_ID }}
           VAPID_PUBLIC_KEY: ${{ secrets.VAPID_PUBLIC_KEY }}

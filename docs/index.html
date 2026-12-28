@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>隱含估值追蹤</title>
-<meta name="app-build" content="28">
+<meta name="app-build" content="29">
 <meta name="theme-color" content="#18202e">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
@@ -336,6 +336,9 @@
      五個資料檔全部懶載入，切到這一頁才抓（history.json 有 783KB）。 -->
 <div id="viewGroups" hidden>
   <p id="groupsStatus" class="hint">切到這一頁才會載入資料…</p>
+  <!-- 資料檔日期對不上時才出現。**不要給它 display**——[hidden] 的 UA 規則是
+       display:none，類別選擇器會蓋掉它（這個專案踩過八次）。.hint 沒有 display。 -->
+  <p id="groupsStale" class="hint error-text" hidden></p>
   <p id="groupsUnknown" class="hint error-text" hidden></p>
 
   <div id="groupsBody" hidden>

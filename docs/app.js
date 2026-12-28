@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  var BUILD = 28;           // 必須與 index.html 的 <meta name="app-build"> 一致
+  var BUILD = 29;           // 必須與 index.html 的 <meta name="app-build"> 一致
   var GAP_GOOD = -5;        // 落差 ≤ -5pp 視為市場低估
   var GAP_BAD = 5;          // 落差 ≥ +5pp 視為市場比我樂觀
   var TV_HEAVY = 60;        // 永續價值佔比 > 60% 要提醒
@@ -2226,6 +2226,22 @@
       + '／上櫃 ' + (d.asOf['上櫃'] || '—') + '・加權指數 '
       + (d.twii.chgPct === null ? '—' : gPct(d.twii.chgPct))
       + '・櫃買指數 ' + tp;
+
+    // 排程某一步默默失敗時，這一頁的資料會比收盤價舊，而 Actions 上看不出來。
+    // 這是唯一一定會被看到的地方。
+    var stale = Store.staleWarning();
+    var sEl = $('groupsStale');
+    sEl.hidden = !stale;
+    if (stale) {
+      var files = [];
+      stale.lagging.forEach(function (x) {
+        if (files.indexOf(x.file) < 0) files.push(x.file);
+      });
+      var oldest = stale.lagging.map(function (x) { return x.date; }).sort()[0];
+      sEl.textContent = '收盤價已經是 ' + stale.close + '，但這一頁的資料停在 '
+        + oldest + '（' + files.join('、') + '）。每日排程那一步失敗了，'
+        + '通常下一次排程會自己補回來。這一頁的數字是舊的那一天。';
+    }
 
     var unknown = Store.unknownMembers();
     var u = $('groupsUnknown');

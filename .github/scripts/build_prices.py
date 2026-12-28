@@ -6,7 +6,7 @@
 
 輸出格式刻意壓到最小：{"代號": ["名稱", 收盤價, "西元日期"]}
 """
-import datetime, http.client, json, time, urllib.error, urllib.request
+import datetime, http.client, json, os, time, urllib.error, urllib.request
 
 # (名稱, 網址, 代號欄, 名稱欄, 收盤欄, 正規化函式)
 #
@@ -190,6 +190,19 @@ def price_or_none(v):
     return f if f > 0 else None
 
 
+class NotReadyYet(Exception):
+    """今天的資料還沒到齊——**這不是失敗，是「等下一槽」**。
+
+    刻意**不繼承 SystemExit**：這一包把 cron 從一天一次（台北午夜前後，
+    兩個市場一定都發布了）改成一天三次，第一槽是台北 16:29。那個時間點
+    很可能上市已經發布、上櫃還沒有，而 build() 原本**只收集每個來源的日期、
+    從來沒有比對過**，會安靜寫出一份混日期的 prices.json。
+
+    其他守門（筆數下限、縮水、資料源凍結）都是「真的出事了」，維持 SystemExit。
+    這一個是「再等四小時就好」，所以 main() 接住它、exit 0、不寫檔。
+    """
+
+
 def build(sources, prev_count=None, today=None):
     """sources 是 [(名稱, rows, code_k, name_k, close_k)]。純轉換，不碰網路，方便測。
 
@@ -224,6 +237,14 @@ def build(sources, prev_count=None, today=None):
         raise SystemExit("合併後 %d 檔，上一版是 %d 檔（只剩 %.0f%%），視為異常，中止不寫檔"
                          % (len(out), prev_count, 100.0 * len(out) / prev_count))
 
+    # **兩個市場的最新日期要一樣。** 不一樣代表有一邊還沒發布今天的收盤，
+    # 這個時候寫檔會做出一份「上市 12-28、上櫃 12-27」的混日期檔案，
+    # 而且完全沒有錯誤——隔天也不會自己好，因為 git diff 看得到變動、會 commit。
+    newest_per_source = {n: max(ds) for n, ds in dates.items() if ds}
+    if len(set(newest_per_source.values())) > 1:
+        raise NotReadyYet("、".join("%s %s" % (n, d)
+                                    for n, d in sorted(newest_per_source.items())))
+
     # 資料源凍結：成功、內容沒變、不 commit、全綠——沒有任何人會發現。
     all_days = sorted({d for ds in dates.values() for d in ds})
     if today is not None and all_days:
@@ -251,6 +272,15 @@ def previous_count(path):
         return None
 
 
+def set_output(key, value):
+    """寫進 $GITHUB_OUTPUT 給後面的步驟當 if 條件用。本機跑沒有這個變數，就跳過。"""
+    path = os.environ.get("GITHUB_OUTPUT")
+    if not path:
+        return
+    with open(path, "a", encoding="utf-8") as f:
+        f.write("%s=%s\n" % (key, value))
+
+
 def main():
     # 關鍵：全部抓完、全部驗過才寫檔。只要有一邊失敗就整個中止——
     # 不然寫出去的檔案會少掉半個市場的條目，而那是安靜地不見，
@@ -262,8 +292,16 @@ def main():
         if norm:
             rows = NORMALIZERS[norm](rows)
         fetched.append((name, rows, c, n, p))
-    out, skipped = build(fetched, prev_count=prev, today=datetime.date.today())
+    try:
+        out, skipped = build(fetched, prev_count=prev, today=datetime.date.today())
+    except NotReadyYet as e:
+        # 不寫檔、不算失敗。**後面幾步也要一起跳過**——不跳的話 build_market
+        # 會照樣把它自己的新日期寫進 market.json，正好做出我們要防的那種落差。
+        print("兩個市場的日期還沒對齊（%s），這一槽先不寫檔，等下一槽" % e)
+        set_output("ready", "false")
+        return
 
+    set_output("ready", "true")
     with open(OUT, "w", encoding="utf-8") as f:
         json.dump(out, f, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
     print("寫出 %s：%d 檔、共跳過 %d 筆無效收盤價" % (OUT, len(out), skipped))

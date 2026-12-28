@@ -1283,6 +1283,15 @@
   // 更新**。只認新形狀的話，舊檔案會讓 `okI` 變成 false——而那不是「官方欄
   // 變空」，是**整個族群頁顯示「資料還沒產生」**。反過來（舊 app 遇到新檔案）
   // 也一樣。所以這裡把兩種都正規化成同一個內部形狀。
+  // indices.json 的 date 兩種形狀都要吃：新的是 {上市,上櫃}、舊的是一個字串。
+  // 一律回成陣列，沒有就是空陣列——**空陣列不可以被當成「落後」**。
+  function datesOf(d) {
+    if (typeof d === 'string' && d) return [d];
+    if (!d || typeof d !== 'object') return [];
+    return ['上市', '上櫃'].map(function (k) { return d[k]; })
+      .filter(function (x) { return typeof x === 'string' && x; });
+  }
+
   function normIndices(ix) {
     if (!ix || typeof ix !== 'object' || !ix.twii) return null;
     if (ix.schema >= 2) {
@@ -1291,6 +1300,8 @@
       return {
         twii: ix.twii,
         tpex: ix.tpex || null,
+        // 新形狀的 date 是 {上市, 上櫃} 物件
+        dates: datesOf(ix.date),
         byMkt: {
           '上市': { ok: listed.ok !== false, sectors: listed.sectors,
                     sectorOf: listed.sectorOf || {} },
@@ -1304,6 +1315,8 @@
     return {
       twii: ix.twii,
       tpex: null,
+      // 舊形狀的 date 是一個字串，不是物件
+      dates: datesOf(ix.date),
       byMkt: {
         '上市': { ok: true, sectors: ix.sectors, sectorOf: ix.sectorOf || {} },
         // 舊檔案沒有上櫃的官方指數，而那是「這份檔案沒有」而不是
@@ -1329,13 +1342,55 @@
       gdata = {
         stocks: m.stocks, asOf: m.asOf || {},
         dates: h.dates, pct: h.pct,
-        twii: ixn.twii, tpex: ixn.tpex, byMkt: ixn.byMkt,
+        twii: ixn.twii, tpex: ixn.tpex, byMkt: ixn.byMkt, ixDates: ixn.dates,
         groups: g.groups,
         eps: (eh && typeof eh === 'object' && !Array.isArray(eh)) ? eh : {}
       };
       return gdata;
     }).catch(function () { gdata = null; return null; });
     return gdataPromise;
+  }
+
+  // ---- 資料檔日期對不上（build 29）----
+  //
+  // 2026-12-24 的排程，build_market.py 讀櫃買產業別時連線斷在半路整支掛掉。
+  // 那一步是 continue-on-error，而**實測 run 與那一步的 conclusion 都是
+  // success**（真正的結果只在 steps.<id>.outcome，不會出現在任何列表上）。
+  // 結果 prices.json 走到 12-24、market.json 與 indices.json 留在 12-23，
+  // 兩個分頁的日期對不上，**沒有任何人會知道**。
+  //
+  // 重試（build 28）只擋得掉瞬斷，擋不掉這個。所以在這裡自己比對，
+  // 讓它在頁面上看得見——那是唯一一定會被看到的地方。
+  //
+  // **只比「收盤價比族群資料新」這一個方向。** 反過來（族群比收盤新）
+  // 不可能發生：build_prices 失敗會讓整個 job 失敗，後面幾步根本不會跑。
+  function staleWarning() {
+    if (!gdata) return null;
+    // 收盤價沒載入（離線、404）就**不要亂報**——不能比的時候沉默比猜好。
+    var cd = closeDates();
+    if (!cd.length) return null;
+    var close = cd[cd.length - 1];
+
+    var checks = [
+      { file: 'market.json', date: gdata.asOf['上市'] },
+      { file: 'market.json', date: gdata.asOf['上櫃'] },
+      { file: 'history.json', date: gdata.dates[gdata.dates.length - 1] }
+    ];
+    (gdata.ixDates || []).forEach(function (d) {
+      checks.push({ file: 'indices.json', date: d });
+    });
+
+    var seen = {}, lagging = [];
+    checks.forEach(function (c) {
+      if (typeof c.date !== 'string' || !c.date) return;   // 缺日期≠落後
+      if (c.date >= close) return;
+      var k = c.file + '|' + c.date;
+      if (seen[k]) return;
+      seen[k] = true;
+      lagging.push(c);
+    });
+    if (!lagging.length) return null;
+    return { close: close, lagging: lagging };
   }
 
   function hasGroupData() { return !!gdata; }
@@ -1637,6 +1692,7 @@
     officialPct: officialPct,
     officialWhy: officialWhy,
     hasOfficial: hasOfficial,
+    staleWarning: staleWarning,
     groupRanking: groupRanking,
     unknownMembers: unknownMembers,
     twiiSeries: twiiSeries,

@@ -116,7 +116,12 @@ function files(over = {}) {
         { id: 'ghost', parent: '測試', name: '含不存在的代號', members: ['1815', '7777'], note: '' }
       ]
     },
-    'eps-history.json': { '2330': { '115Q3': 78.75 }, '1815': { '115Q2': 2.0, '115Q3': 3.41 } }
+    'eps-history.json': { '2330': { '115Q3': 78.75 }, '1815': { '115Q2': 2.0, '115Q3': 3.41 } },
+    // 收盤價。staleWarning() 拿它跟族群四個日期比。
+    'prices.json': {
+      '2330': ['台積電', 2145, '2026-12-22'],
+      '1815': ['富喬', 96.6, '2026-12-22']
+    }
   };
   Object.keys(over).forEach((k) => { base[k] = over[k]; });
   return base;
@@ -160,6 +165,20 @@ function withData(over = {}) {
   const S = loadStore(files(over));
   S.load();
   return S.loadGroupData().then(() => S);
+}
+
+// staleWarning() 要同時有收盤價與族群資料才比得出來。
+async function withCloses(over = {}) {
+  const S = loadStore(files(over));
+  S.load();
+  await S.loadCloses();
+  await S.loadGroupData();
+  return S;
+}
+
+// 把 prices.json 整份換成另一天
+function pricesAt(date) {
+  return { '2330': ['台積電', 2145, date], '1815': ['富喬', 96.6, date] };
 }
 
 // ---- 1. 載入：四個核心檔缺一個就不半套渲染 ----
@@ -633,6 +652,86 @@ async function testTpexSeries() {
 }
 
 
+// ---- 10. 資料檔日期對不上（build 29）----
+
+async function testStaleWarning() {
+  // 2026-12-24 的排程，build_market 讀櫃買產業別時連線斷在半路整支掛掉。
+  // 那一步是 continue-on-error，而**實測 run 與那一步的 conclusion 都是
+  // success**——Actions 上一片綠，而 prices.json 走到 12-24、market.json
+  // 與 indices.json 留在 12-23。沒有任何人會知道。這一條就是要讓它看得見。
+
+  const aligned = await withCloses();
+  eq('五個日期一致 → 不報（null，不是空物件）', aligned.staleWarning(), null);
+
+  // market.json 落後：上市與上櫃同一天，去重後只算一個檔案
+  const mLag = await withCloses({ 'prices.json': pricesAt('2026-12-23') });
+  const w1 = mLag.staleWarning();
+  ok('收盤價比較新 → 要報', w1 !== null);
+  eq('報的是今天的收盤價日期', w1 && w1.close, '2026-12-23');
+  eq('三個檔案都落後時三個都列出來',
+    w1 && w1.lagging.map((x) => x.file).sort(),
+    ['history.json', 'indices.json', 'market.json']);
+  eq('同一個檔案同一天只列一次（market 的上市與上櫃一樣）',
+    w1 && w1.lagging.filter((x) => x.file === 'market.json').length, 1);
+
+  // 只有 history 落後（market 與 indices 跟上收盤價）
+  const hLag = await withCloses({
+    'prices.json': pricesAt('2026-12-23'),
+    'market.json': { ...files()['market.json'], asOf: { 上市: '2026-12-23', 上櫃: '2026-12-23' } },
+    'indices.json': { ...files()['indices.json'], date: { 上市: '2026-12-23', 上櫃: '2026-12-23' } }
+  });
+  const w2 = hLag.staleWarning();
+  eq('只有 history 落後 → 只指名 history.json',
+    w2 && w2.lagging.map((x) => x.file), ['history.json']);
+  eq('而且帶出它停在哪一天', w2 && w2.lagging[0].date, '2026-12-22');
+
+  // 只有 indices 落後
+  const iLag = await withCloses({
+    'prices.json': pricesAt('2026-12-23'),
+    'market.json': { ...files()['market.json'], asOf: { 上市: '2026-12-23', 上櫃: '2026-12-23' } },
+    'history.json': { ...files()['history.json'], dates: ['2026-12-18', '2026-12-21', '2026-12-23'] }
+  });
+  eq('只有 indices 落後 → 只指名 indices.json',
+    (iLag.staleWarning() || {}).lagging?.map((x) => x.file), ['indices.json']);
+
+  // **收盤價沒載入就不要亂報。** 離線、404、還沒抓到都算。
+  const noCloses = await withData({ 'prices.json': null });
+  eq('prices.json 抓不到 → 不報（不能比的時候沉默）', noCloses.staleWarning(), null);
+  const neverLoaded = loadStore(files());
+  neverLoaded.load();
+  await neverLoaded.loadGroupData();
+  eq('沒呼叫過 loadCloses → 不報', neverLoaded.staleWarning(), null);
+
+  // 族群資料本身沒有的時候也不報（那一頁會顯示自己的訊息）
+  const noGroup = loadStore(files({ 'market.json': null }));
+  noGroup.load();
+  await noGroup.loadCloses();
+  await noGroup.loadGroupData();
+  eq('族群資料載不到 → 不報', noGroup.staleWarning(), null);
+
+  // **舊形狀的 indices.json（date 是字串）不可以誤報。**
+  const oldOk = await withCloses({ 'indices.json': OLD_INDICES });
+  eq('舊形狀、日期一致 → 不報', oldOk.staleWarning(), null);
+  const oldLag = await withCloses({
+    'indices.json': { ...OLD_INDICES, date: '2026-12-19' }
+  });
+  eq('舊形狀、日期落後 → 照樣指名 indices.json',
+    (oldLag.staleWarning() || {}).lagging?.filter((x) => x.file === 'indices.json')
+      .map((x) => x.date), ['2026-12-19']);
+
+  // 缺日期不等於落後
+  const noDate = await withCloses({
+    'prices.json': pricesAt('2026-12-22'),
+    'market.json': { ...files()['market.json'], asOf: {} }
+  });
+  eq('market.json 沒有 asOf → 不算落後', noDate.staleWarning(), null);
+
+  // **反方向不可以報。** 族群資料比收盤價新是不可能的（build_prices 失敗
+  // 會讓整個 job 失敗，後面幾步根本不會跑），真的發生也不該亂叫。
+  const ahead = await withCloses({ 'prices.json': pricesAt('2026-12-01') });
+  eq('族群資料比收盤價新 → 不報', ahead.staleWarning(), null);
+}
+
 async function run() {
   await testLoad();
   await testPctAt();
@@ -648,6 +747,7 @@ async function run() {
   await testOfficialOnlyLatest();
   await testTpexSeries();
   await testBeforeLoad();
+  await testStaleWarning();
   testRealFiles();
 
   console.log(`通過 ${passed} 項`);

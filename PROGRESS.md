@@ -12,7 +12,7 @@
 
 ## 1. 目前狀態（更新日期：2026-12-29）
 
-- **版本**：**build 28**。三處版本號同步（`index.html` 的 `app-build`、`app.js` 的
+- **版本**：**build 29**。三處版本號同步（`index.html` 的 `app-build`、`app.js` 的
   `BUILD`、`sw.js` 的 `CACHE`）皆為 28。
   中間經過：build 19（修 gist 推送不帶 `lastPushAt`）、build 20（補 `navigator.share`）、
   build 21（抓昨收）、build 22（LINE 直達）、build 23（收盤通知）、
@@ -21,14 +21,14 @@
   build 27（第七包：族群排行榜。四個分頁、五個新資料檔、兩套新測試）、
   **build 28（補上櫃的官方產業類指數＋櫃買指數 benchmark）**。
 - **網址**：https://abc15642394-ctrl.github.io/implied-valuation/（public repo，Pages 根目錄 `docs/`）
-- **技術**：無建置流程的 vanilla JS，三個 IIFE 依序載入：`valuation.js`（兩段式 DCF，100 行、從未改過）→ `store.js`（localStorage，資料 key `iv-calc-v1`，`schemaVersion: 2`；**1658 行**）→ `app.js`（UI，**3739 行**）。
-  `app.css` 2130 行、`index.html` 667 行、`sw.js` 181 行。
-  另有 `.github/scripts/`：`build_prices.py`（273 行，抓收盤）、`build_market.py`（665 行，
+- **技術**：無建置流程的 vanilla JS，三個 IIFE 依序載入：`valuation.js`（兩段式 DCF，100 行、從未改過）→ `store.js`（localStorage，資料 key `iv-calc-v1`，`schemaVersion: 2`；**1714 行**）→ `app.js`（UI，**3755 行**）。
+  `app.css` 2130 行、`index.html` 670 行、`sw.js` 181 行。
+  另有 `.github/scripts/`：`build_prices.py`（311 行，抓收盤）、`build_market.py`（665 行，
   本益比／EPS／月營收／產業別／**兩個市場的類股指數**）、`build_history.py`（402 行，
   每日漲跌幅＋兩個指數）、`notify.mjs`（發通知），以及**六套測試**：
-  `test_notify.mjs`（293 項）／`test_market.py`（243 項）／`test_groups.mjs`（159 項）／
-  `test_store.mjs`（126 項）／`test_match.mjs`（78 項）／`test_prices.py`（78 項）。
-  合計 **977 項**，每一條都做過突變測試。
+  `test_notify.mjs`（293 項）／`test_market.py`（243 項）／`test_groups.mjs`（174 項）／
+  `test_store.mjs`（126 項）／`test_match.mjs`（78 項）／`test_prices.py`（97 項）。
+  合計 **1011 項**，每一條都做過突變測試。
   唯一的執行期依賴是 `web-push@3.6.7`，只有 Actions 的通知腳本用到。
 - **四個分頁**：追蹤清單／隱含總表／AI insight／**族群**（build 27 新增）。
 - **`docs/` 底下的資料檔**（全部由 Actions 每個交易日重建）：
@@ -267,8 +267,8 @@ gist 的內容是檔案，壞成什麼樣都有可能。修法是只在它是數
 第三輪就是讀那五個的 diff 才抓到的。檔案清單是從 commit `6db2ab0` 核對的。）
 
 **測試（build 23 起逐包累積，目前六套）**：`test_notify.mjs` 293 項、
-`test_market.py` 243 項、`test_groups.mjs` 159 項、`test_store.mjs` 126 項、
-`test_match.mjs` 78 項、`test_prices.py` 78 項，合計 **977 項**。
+`test_market.py` 243 項、`test_groups.mjs` 174 項、`test_store.mjs` 126 項、
+`test_match.mjs` 78 項、`test_prices.py` 97 項，合計 **1011 項**。
 （build 26 時是四套 500 項；第 7 包新增 `test_market.py` 與 `test_groups.mjs`，
 並擴充了 `test_store.mjs` 與 `test_match.mjs`。）
 都不裝東西、不碰網路、不需要 secret，workflow 最後一步會跑。
@@ -486,6 +486,18 @@ LINE 訊息比對的四個守門規則、斷言不可以依賴「某一檔今天
   **教訓：「不含某字串」幾乎都是空心的；要比對整個輸出。
   而且測試要走真實路徑，不能只測被呼叫的那一層。**
 
+38. **❌ 「排程只是會誤點」**（2026-12-29）→ **也會整天不跑**。
+  29 次排程實測：誤點中位數 9.6 小時，但 **2026-12-02 與 2026-12-28
+  是完全沒有觸發**，不是延遲。GitHub 官方文件寫的是「高載時會延遲」，
+  而且**佇列中的 run 可能被丟掉**——後面那半句才是重點。
+  只調 cron 時間救不了「被丟掉」，所以改成一天三槽：不是為了跑三次，
+  是為了有三次機會。**這不會讓它變準時。**
+
+39. **❌ 「測試函式寫完就會跑」**（2026-12-29）→ build 29 把
+  `testStaleWarning()` 加進 `test_groups.mjs`，**但沒有加進 `run()`**。
+  測試照樣全綠，而總數停在 159 沒動。是看了總數才發現的。
+  **新增測試函式之後要核對總數有沒有變**，不能只看「全部通過」。
+
 ## 5. 待使用者回覆的問題
 
 **已完成（不再待回覆）**：
@@ -581,10 +593,10 @@ build 23–26 之後再加上自動測試，而且**這些是可以自動跑的*
 ```
 node .github/scripts/test_notify.mjs     # 293 項
 python3 .github/scripts/test_market.py   # 243 項（build 27 新增）
-node .github/scripts/test_groups.mjs     # 159 項（build 27 新增）
+node .github/scripts/test_groups.mjs     # 174 項（build 27 新增）
 node .github/scripts/test_store.mjs      # 126 項
 node .github/scripts/test_match.mjs      #  78 項
-python3 .github/scripts/test_prices.py   #  78 項（build 26 新增）
+python3 .github/scripts/test_prices.py   #  97 項（build 26 新增）
 ```
 
 不裝東西、不碰網路、不需要 secret；workflow 最後一步也會跑。
@@ -601,6 +613,22 @@ python3 .github/scripts/test_prices.py   #  78 項（build 26 新增）
 > 這一條現在由 `testMainCardColumns()` 自動擋。
 
 ## 更新紀錄
+
+- **2026-12-29：build 29——排程改三個時段，資料落差改在 app 上顯示。**
+  使用者發現頁面停在 12-24。查出兩件事：**12-28 的排程整天沒觸發**
+  （29 次排程實測：誤點中位數 9.6 小時、93% 超過 6 小時、最久 21.4 小時，
+  12-02 與 12-28 完全沒跑）；而 **12-24 那次 `build_market` 其實失敗了**
+  （`IncompleteRead`），但那一步是 `continue-on-error`——實測 **run 與那一步
+  的 `conclusion` 都是 `success`**，Actions 上一片綠（第 4 節第 36 條）。
+  → cron 改成一天三槽、都避開整點（**不會變準時，只是從一次機會變成三次**）；
+  `cancel-in-progress` 改成 `false`（三槽會重疊，true 會砍掉正在 push 的那個）；
+  `build_prices.py` 新增 `NotReadyYet`——**兩個市場日期不一致就不寫檔、exit 0、
+  等下一槽**（第一槽台北 16:29，上櫃很可能還沒發布），workflow 四個下游步驟
+  靠 `steps.prices.outputs.ready` 一起跳過；族群頁新增 `#groupsStale` 橫幅，
+  收盤價比這一頁新的時候指名是哪幾個檔案落後。
+  測試 977 → **1011 項**，13 次突變測試全部抓到。
+  **既有的 `test_two_dates_or_one()` 整條反過來寫**——它原本斷言「不同日期時
+  各自保留」，那在一天只跑一次時是對的，三槽之後不是。
 
 - **2026-12-29：抓資料的三支腳本加上重試。** 起因是使用者發現頁面停在 12-24。
   查下去是兩件事：12-28 的排程到台北 12-29 00:34 還沒觸發（誤點問題，未處理）；

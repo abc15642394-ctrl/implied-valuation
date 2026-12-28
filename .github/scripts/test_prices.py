@@ -234,14 +234,122 @@ def test_frozen_source():
 # 所以兩種都得支援，不能寫死「一定有兩個日期」。
 
 def test_two_dates_or_one():
-    out, _ = build(sources(rows(1300, date="1151119"), tpex(1000, date="1151120")),
-                      today=TODAY)
-    days = sorted({v[2] for v in out.values()})
-    eq("兩個交易所不同日期時，各自保留自己的", days, ["2026-11-19", "2026-11-20"])
+    """**build 29 把這條反過來了。**
+
+    原本的斷言是「兩個交易所不同日期時，各自保留自己的」。那在 cron 一天
+    只跑一次、而且因為誤點一律落在台北午夜前後時是對的——那個時間點兩邊
+    一定都發布了，日期不同只可能是端點本身落後（舊的 TWSE OpenAPI）。
+
+    build 29 把 cron 改成一天三槽，第一槽是**台北 16:29**。那個時間點
+    很可能上市已經發布、上櫃還沒有。這時候寫檔會做出一份「上市 12-28、
+    上櫃 12-27」的混日期檔案，而且會 commit、會據此送通知——然後四小時後
+    的下一槽再寫一次、再送一次。同一天兩個半套狀態。
+
+    所以現在不一致就不寫，等下一槽。`build_history` 的 one_day() 為了
+    一模一樣的理由早就這樣做了（見 test_one_day_needs_both_markets）。
+
+    **代價講清楚**：某一邊真的整天掛掉時，另一邊那天的收盤價也不會進來。
+    那是罕見狀況，而 MAX_STALE_DAYS=10 的凍結守門會在撐太久時讓整支紅掉。
+    """
+    hit = []
+    try:
+        with quiet():
+            build(sources(rows(1300, date="1151119"), tpex(1000, date="1151120")),
+                  today=TODAY)
+    except bp.NotReadyYet as e:
+        hit.append(str(e))
+    eq("兩個交易所日期不同 → 丟 NotReadyYet、不寫檔", len(hit), 1)
+    ok("訊息要說出是誰跟誰（給公開 log 看，只有來源名與日期）",
+       hit and "TWSE 2026-11-19" in hit[0] and "TPEx 2026-11-20" in hit[0],
+       str(hit))
+
+    # **不可以是 SystemExit 的子類**：那會讓整個 job 失敗、GitHub 寄信，
+    # 而這只是「再等四小時」。
+    ok("NotReadyYet 不是 SystemExit", not issubclass(bp.NotReadyYet, SystemExit))
+    ok("NotReadyYet 不是 BaseException 直系以外的東西",
+       issubclass(bp.NotReadyYet, Exception))
+
+    # 其他守門維持 SystemExit——那些是真的出事了。
+    for name, bad in (
+            ("筆數低於下限", lambda: build(sources(rows(10), tpex(1000)), today=TODAY)),
+            ("比上一版縮水", lambda: build(sources(rows(1300), tpex(1000)),
+                                      prev_count=9000, today=TODAY)),
+            ("資料源凍結", lambda: build(sources(rows(1300, date="1150101"),
+                                             tpex(1000, date="1150101")),
+                                     today=TODAY)),
+    ):
+        got = None
+        try:
+            with quiet():
+                bad()
+        except BaseException as e:
+            got = type(e).__name__
+        eq("%s 仍然是 SystemExit" % name, got, "SystemExit")
 
     out2, _ = build(sources(rows(1300, date="1151120"), tpex(1000, date="1151120")),
-                       today=TODAY)
-    eq("對齊時只有一個日期", sorted({v[2] for v in out2.values()}), ["2026-11-20"])
+                    today=TODAY)
+    eq("對齊時照常寫，而且只有一個日期",
+       sorted({v[2] for v in out2.values()}), ["2026-11-20"])
+
+
+def test_ready_output():
+    """`ready` 要寫進 $GITHUB_OUTPUT，workflow 的四個步驟靠它決定跳不跳。
+
+    **不跳的話反而更糟**：build_prices 沒寫檔，但 build_market 會照樣把它
+    自己的 MI_INDEX 新日期寫進 market.json，正好做出要防的那種落差。
+    """
+    import tempfile
+    fd, path = tempfile.mkstemp()
+    os.close(fd)
+    old = os.environ.get("GITHUB_OUTPUT")
+    os.environ["GITHUB_OUTPUT"] = path
+    try:
+        bp.set_output("ready", "false")
+        bp.set_output("ready", "true")
+        with io.open(path, encoding="utf-8") as f:
+            got = f.read()
+        eq("兩次都寫進去（append，不是覆寫）", got, "ready=false\nready=true\n")
+    finally:
+        if old is None:
+            os.environ.pop("GITHUB_OUTPUT", None)
+        else:
+            os.environ["GITHUB_OUTPUT"] = old
+        os.unlink(path)
+
+    # 沒有這個環境變數時不可以爆（本機直接跑腳本就是這種情況）
+    old2 = os.environ.pop("GITHUB_OUTPUT", None)
+    try:
+        bp.set_output("ready", "true")
+        ok("本機沒有 GITHUB_OUTPUT 時安靜跳過", True)
+    except Exception as e:
+        ok("本機沒有 GITHUB_OUTPUT 時安靜跳過", False, repr(e))
+    finally:
+        if old2 is not None:
+            os.environ["GITHUB_OUTPUT"] = old2
+
+
+def test_workflow_gates_on_ready():
+    """workflow 的四個步驟都要掛 if，而且 build_prices 那一步要有 id。"""
+    import re
+    with io.open(os.path.join(ROOT, ".github/workflows/prices.yml"),
+                 encoding="utf-8") as f:
+        wf = f.read()
+    ok("build_prices 那一步有 id: prices", re.search(r"id:\s*prices", wf) is not None)
+    n = wf.count("if: steps.prices.outputs.ready != 'false'")
+    eq("四個下游步驟都掛了 if", n, 4)
+    for step in ("抓取族群頁的市場資料", "追加今天的漲跌幅到歷史檔",
+                 "有變動才 commit", "送收盤通知"):
+        seg = wf.split("- name: " + step)[1].split("- name:")[0]
+        ok("「%s」掛了 if" % step,
+           "if: steps.prices.outputs.ready != 'false'" in seg, seg[:120])
+
+    # cron：三槽、都避開整點
+    crons = re.findall(r"- cron: '([^']+)'", wf)
+    eq("三個時段", len(crons), 3)
+    for c in crons:
+        ok("避開整點：%s" % c, not c.startswith("0 "), c)
+    ok("cancel-in-progress 必須是 false（三槽會重疊，true 會砍掉正在 push 的那個）",
+       "cancel-in-progress: false" in wf)
 
 
 # ---- 8. 輸出格式 ----
@@ -334,10 +442,13 @@ def test_normalize_twse():
         {"Code": "%04d" % (3000 + i), "Name": "測試%d" % i,
          "ClosingPrice": "100.50", "Date": "1151222"} for i in range(1000)]
 
+    # **兩邊的日期要對齊。** mi_payload() 用 20261222（→1151222），而 tpex() 的
+    # 預設是 1151120——build 29 起日期不一致會丟 NotReadyYet，不寫檔。
+    # 那是 fixture 的隨意值，不是這條測試要講的事，所以直接對齊。
     a, _ = build_ok("MI_INDEX 形狀建得出來",
-                    sources(mi_rows, tpex(800)), today=TODAY)
+                    sources(mi_rows, tpex(800, date="1151222")), today=TODAY)
     b, _ = build_ok("OpenAPI 形狀建得出來",
-                    sources(openapi_rows, tpex(800)), today=TODAY)
+                    sources(openapi_rows, tpex(800, date="1151222")), today=TODAY)
     eq("兩種形狀對 2330 的結果一樣", a.get("2330"), b.get("2330"))
     eq("兩種形狀的檔數一樣", len(a), len(b))
     ok("沒成交那一列（收盤價 '--'）被跳過", "00625K" not in a)
@@ -386,6 +497,8 @@ def run():
     test_shrink_vs_previous()
     test_frozen_source()
     test_two_dates_or_one()
+    test_ready_output()
+    test_workflow_gates_on_ready()
     test_shape()
     test_previous_count()
     test_normalize_twse()
