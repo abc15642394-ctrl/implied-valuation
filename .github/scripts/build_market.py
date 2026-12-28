@@ -17,7 +17,7 @@ build_prices.py 只管收盤價（docs/prices.json，既有的 app 與四套測�
   • 跟上一版比不能少太多（絕對下限擋不住「少了三成」）
   • 資料太舊就中止（資料源凍結會成功、不 commit、全綠，沒有人會發現）
 """
-import datetime, json, os, urllib.parse, urllib.request
+import datetime, http.client, json, os, time, urllib.error, urllib.parse, urllib.request
 
 OUT_MARKET = "docs/market.json"
 OUT_INDICES = "docs/indices.json"
@@ -67,10 +67,59 @@ SHRINK_TOLERANCE = 0.8     # 跟上一版比，少於這個比例就中止
 MAX_STALE_DAYS = 10        # 最新日期距今超過這麼多天，視為資料源凍結
 
 
+# ---- 瞬斷就重試 ----
+#
+# **2026-12-24 真的發生過**：build_market 讀櫃買產業別時連線斷在半路
+# （IncompleteRead，89720 bytes read, 996960 more expected），整支掛掉。
+# 那一步是 continue-on-error，所以 workflow 看起來是綠的，但 market.json
+# 與 indices.json 卡在前一天，而 prices.json 已經往前走了——兩個分頁的
+# 日期對不上，而且**沒有任何人會收到通知**。隔天的排程才自己補回來。
+#
+# 一次瞬斷不該丟掉整天的資料，所以退避重試。
+RETRIES = 3          # 總共試幾次（含第一次）
+RETRY_WAIT = 2.0     # 第一次重試前等幾秒，之後加倍
+
+# 會自己好的失敗：連線斷掉／被對方關掉、逾時、對方 5xx、讀到一半的 JSON。
+# （IncompleteRead 與 RemoteDisconnected 都是 HTTPException 的子類。）
+TRANSIENT = (urllib.error.URLError, http.client.HTTPException,
+             TimeoutError, ConnectionError, json.JSONDecodeError)
+
+
+def short_name(url):
+    """給 log 用的短名字。去掉 query string——日期之類的參數是雜訊。"""
+    return url.split("?")[0].rstrip("/").rsplit("/", 1)[-1] or "request"
+
+
+def with_retry(label, call):
+    """暫時性的失敗就退避重試，其他一律直接往上丟。
+
+    **4xx 不重試**：那是我們自己送錯了（網址、參數），重試只是白等三次。
+    5xx 要重試，那是對方的問題，通常過幾秒就好。
+
+    log 只印 label 與例外的類別名稱。**Actions 的 log 是公開的**，
+    這裡絕不可以印出回應內容。
+    """
+    for attempt in range(1, RETRIES + 1):
+        try:
+            return call()
+        except TRANSIENT as e:
+            if isinstance(e, urllib.error.HTTPError) and 400 <= e.code < 500:
+                raise
+            if attempt == RETRIES:
+                raise
+            wait = RETRY_WAIT * (2 ** (attempt - 1))
+            print("  %s 第 %d 次失敗（%s），%.0f 秒後重試"
+                  % (label, attempt, type(e).__name__, wait))
+            time.sleep(wait)
+
+
 def fetch(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "implied-valuation-bot"})
-    with urllib.request.urlopen(req, timeout=60) as r:
-        return json.loads(r.read().decode("utf-8"))
+    def once():
+        req = urllib.request.Request(
+            url, headers={"User-Agent": "implied-valuation-bot"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return json.loads(r.read().decode("utf-8"))
+    return with_retry(short_name(url), once)
 
 
 def post_form(url, fields):
@@ -79,12 +128,15 @@ def post_form(url, fields):
     **送 JSON body 不行**：會回 200、但完全忽略 date，直接給最新一期。
     """
     data = urllib.parse.urlencode(fields).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers={
-        "User-Agent": "implied-valuation-bot",
-        "Content-Type": "application/x-www-form-urlencoded",
-    })
-    with urllib.request.urlopen(req, timeout=60) as r:
-        return json.loads(r.read().decode("utf-8"))
+
+    def once():
+        req = urllib.request.Request(url, data=data, headers={
+            "User-Agent": "implied-valuation-bot",
+            "Content-Type": "application/x-www-form-urlencoded",
+        })
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return json.loads(r.read().decode("utf-8"))
+    return with_retry(short_name(url), once)
 
 
 def iso_to_roc(date_iso):

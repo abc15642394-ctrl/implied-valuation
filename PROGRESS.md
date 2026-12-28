@@ -10,7 +10,7 @@
 > （它確實抓到過我回報錯的數字與錯的歸因），這一次沒有那層保護。
 > 下面凡是這一次新加的、而且只有我一個人看過的，都標了「（主 session 自驗）」。
 
-## 1. 目前狀態（更新日期：2026-12-23）
+## 1. 目前狀態（更新日期：2026-12-29）
 
 - **版本**：**build 28**。三處版本號同步（`index.html` 的 `app-build`、`app.js` 的
   `BUILD`、`sw.js` 的 `CACHE`）皆為 28。
@@ -23,12 +23,12 @@
 - **網址**：https://abc15642394-ctrl.github.io/implied-valuation/（public repo，Pages 根目錄 `docs/`）
 - **技術**：無建置流程的 vanilla JS，三個 IIFE 依序載入：`valuation.js`（兩段式 DCF，100 行、從未改過）→ `store.js`（localStorage，資料 key `iv-calc-v1`，`schemaVersion: 2`；**1658 行**）→ `app.js`（UI，**3739 行**）。
   `app.css` 2130 行、`index.html` 667 行、`sw.js` 181 行。
-  另有 `.github/scripts/`：`build_prices.py`（224 行，抓收盤）、`build_market.py`（613 行，
-  本益比／EPS／月營收／產業別／**兩個市場的類股指數**）、`build_history.py`（350 行，
+  另有 `.github/scripts/`：`build_prices.py`（273 行，抓收盤）、`build_market.py`（665 行，
+  本益比／EPS／月營收／產業別／**兩個市場的類股指數**）、`build_history.py`（402 行，
   每日漲跌幅＋兩個指數）、`notify.mjs`（發通知），以及**六套測試**：
-  `test_notify.mjs`（293 項）／`test_market.py`（204 項）／`test_groups.mjs`（159 項）／
+  `test_notify.mjs`（293 項）／`test_market.py`（243 項）／`test_groups.mjs`（159 項）／
   `test_store.mjs`（126 項）／`test_match.mjs`（78 項）／`test_prices.py`（78 項）。
-  合計 **938 項**，每一條都做過突變測試。
+  合計 **977 項**，每一條都做過突變測試。
   唯一的執行期依賴是 `web-push@3.6.7`，只有 Actions 的通知腳本用到。
 - **四個分頁**：追蹤清單／隱含總表／AI insight／**族群**（build 27 新增）。
 - **`docs/` 底下的資料檔**（全部由 Actions 每個交易日重建）：
@@ -267,8 +267,8 @@ gist 的內容是檔案，壞成什麼樣都有可能。修法是只在它是數
 第三輪就是讀那五個的 diff 才抓到的。檔案清單是從 commit `6db2ab0` 核對的。）
 
 **測試（build 23 起逐包累積，目前六套）**：`test_notify.mjs` 293 項、
-`test_market.py` 204 項、`test_groups.mjs` 159 項、`test_store.mjs` 126 項、
-`test_match.mjs` 78 項、`test_prices.py` 78 項，合計 **938 項**。
+`test_market.py` 243 項、`test_groups.mjs` 159 項、`test_store.mjs` 126 項、
+`test_match.mjs` 78 項、`test_prices.py` 78 項，合計 **977 項**。
 （build 26 時是四套 500 項；第 7 包新增 `test_market.py` 與 `test_groups.mjs`，
 並擴充了 `test_store.mjs` 與 `test_match.mjs`。）
 都不裝東西、不碰網路、不需要 secret，workflow 最後一步會跑。
@@ -466,6 +466,26 @@ LINE 訊息比對的四個守門規則、斷言不可以依賴「某一檔今天
   ＝ 7 條線，`i % 6` 會讓第 7 條繞回 c0 跟第 1 項撞色。兩條都在圖上，
   而且不會有任何錯誤。**加第二條 benchmark 時自己算出來的，不是看出來的。**
 
+36. **❌ 「workflow 是綠的就代表資料是對的」**（2026-12-29）→ **不代表**。
+  12-24 那次 `build_market` 因為 `IncompleteRead` 整支失敗，但那一步是
+  `continue-on-error`，所以 Actions 上一片綠。結果是 `prices.json` 走到 12-24、
+  `market.json` 與 `indices.json` 留在 12-23——**兩個分頁的日期對不上，
+  而且沒有任何人會知道**。`continue-on-error` 是對的設計（族群頁掛掉不該
+  擋住收盤價），錯的是**它失敗之後沒有任何痕跡會被看到**。
+  現在至少瞬斷會重試三次；但「某一步默默失敗了」這件事本身仍然看不出來，
+  要等下一次有人盯著日期才會發現。
+
+37. **❌ 「斷言只要寫了就有保護」——第三次踩到空心斷言**（2026-12-29）→
+  我寫了三條「log 不可以印出回應內容」，用的是「輸出裡不含 2145」。
+  突變測試把 `type(e).__name__` 換成 `e` 之後，**三條全部照樣通過**：
+  `IncompleteRead` 的 `str()` 本來就不含 body，那三條永遠成立。
+  改成**整行對比**（`log 就是固定的那一行`）才抓得到。
+  同一輪還有第二條：「`fetch` 要傳短名字而不是完整網址」我只驗了
+  `with_retry` 本身，沒走真的 `fetch`，所以把 `short_name(url)` 換成 `url`
+  時測試全綠。補了一條把 `urlopen` 換掉、真的走 `fetch` 的測試才抓到。
+  **教訓：「不含某字串」幾乎都是空心的；要比對整個輸出。
+  而且測試要走真實路徑，不能只測被呼叫的那一層。**
+
 ## 5. 待使用者回覆的問題
 
 **已完成（不再待回覆）**：
@@ -560,7 +580,7 @@ build 23–26 之後再加上自動測試，而且**這些是可以自動跑的*
 
 ```
 node .github/scripts/test_notify.mjs     # 293 項
-python3 .github/scripts/test_market.py   # 204 項（build 27 新增）
+python3 .github/scripts/test_market.py   # 243 項（build 27 新增）
 node .github/scripts/test_groups.mjs     # 159 項（build 27 新增）
 node .github/scripts/test_store.mjs      # 126 項
 node .github/scripts/test_match.mjs      #  78 項
@@ -581,6 +601,21 @@ python3 .github/scripts/test_prices.py   #  78 項（build 26 新增）
 > 這一條現在由 `testMainCardColumns()` 自動擋。
 
 ## 更新紀錄
+
+- **2026-12-29：抓資料的三支腳本加上重試。** 起因是使用者發現頁面停在 12-24。
+  查下去是兩件事：12-28 的排程到台北 12-29 00:34 還沒觸發（誤點問題，未處理）；
+  而 **12-24 那次 `build_market` 其實失敗了**——讀櫃買產業別 OpenAPI 時連線斷在
+  半路（`IncompleteRead`，89720/996960 bytes）。那一步是 `continue-on-error`，
+  所以 workflow 是綠的，但 `prices.json` 走到 12-24、`market.json` 與
+  `indices.json` 卡在 12-23，**兩個分頁的日期對不上而且沒有人會收到通知**，
+  隔天的排程才自己補回來（第 4 節第 36 條）。
+  → `fetch()` 與 `post_form()` 包上 `with_retry()`：退避重試 3 次（2 秒、4 秒），
+  **4xx 不重試**（自己送錯，重試只是白等），5xx 與連線中斷才重試。
+  三支都加，`build_prices.py` 尤其重要——它不是 `continue-on-error`，
+  一次瞬斷會讓整個 workflow 失敗、那一天連收盤價都沒有。
+  測試 938 → **977 項**，做了 **12 次突變測試**，其中 2 次抓到我自己的問題
+  （第 4 節第 37 條）。實跑一次資料鏈，五份資料檔一個 byte 都沒變。
+  **沒有動 cron，也沒有升版本號**（`docs/` 底下一個檔案都沒改）。
 
 - **2026-12-23：build 28——補上櫃的官方產業類指數。**
   起因是使用者問「圖二的內容為什麼只有上市的股票？」。查下去才發現

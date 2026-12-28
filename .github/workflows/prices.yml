@@ -53,8 +53,22 @@ jobs:
       #
       # 這兩步失敗不該擋住收盤價。收盤價是這個 workflow 最重要的產出，
       # 而族群頁是「想看才開」的加分頁——它的資料沒更新，頁面會顯示舊的那一份，
-      # 不會壞掉。所以 continue-on-error，但仍然會在 Actions 頁面標成黃色，
-      # 連續幾天沒更新還是看得出來。
+      # 不會壞掉。所以 continue-on-error。
+      #
+      # ⚠️ **但失敗完全看不出來。** 原本這裡寫「仍然會在 Actions 頁面標成黃色」
+      # ——那是錯的。2026-12-24 這一步真的掛了（IncompleteRead），實測：
+      #
+      #     run 的 conclusion  = success
+      #     這一步的 conclusion = success   ← continue-on-error 會把它蓋成 success
+      #
+      # 真正的結果在 `steps.<id>.outcome`，而那個東西不會出現在列表上。
+      # 所以整個 Actions 頁面一片綠，而 prices.json 走到 12-24、market.json
+      # 與 indices.json 留在 12-23，兩個分頁的日期對不上，沒有人會知道。
+      # 隔天的排程才自己補回來。
+      #
+      # 現在三支腳本的 fetch/post_form 都會退避重試 3 次（見 build_market.py
+      # 的 with_retry），瞬斷不至於再丟掉一整天。但「某一步默默失敗了」本身
+      # 仍然看不出來——要讓它看得出來還得另外做。
       - name: 抓取族群頁的市場資料
         continue-on-error: true
         run: python3 .github/scripts/build_market.py

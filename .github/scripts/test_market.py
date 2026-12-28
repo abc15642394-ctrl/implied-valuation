@@ -14,6 +14,7 @@
   5. 區間漲幅要把每日漲跌串起來，**不可以拿頭尾收盤價相除**——除權息日會變成假跌。
 """
 import importlib.util
+import json
 import io
 import os
 import sys
@@ -35,9 +36,20 @@ bh = _load("build_history")
 # 不這樣做的話，哪天某個純函式裡偷偷多了一次請求，測試會在本機安靜地連出去
 # （而且在 CI 上看起來一樣是綠的）。build 28 就是這樣撞到的：
 # tpex_day 多抓了一次櫃買指數，餵假資料的測試開始真的打官方站。
+# 換掉之前先留住真貨。下面有一條測試要驗「fetch 傳進 with_retry 的是短名字
+# 而不是完整網址」——那條必須走真的 fetch，但它把 urlopen 換成會爆的版本，
+# 所以一樣不連網。
+_REAL = {}
+
+
 def _no_net(*a, **k):
     raise AssertionError("測試不可以連網——這條路徑有沒有被 stub 住？")
 
+
+_REAL["bm_fetch"] = bm.fetch
+_REAL["bm_post"] = bm.post_form
+_REAL["bh_fetch"] = bh.fetch
+_REAL["bh_post"] = bh.post_form
 
 bm.fetch = _no_net
 bm.post_form = _no_net
@@ -848,6 +860,215 @@ def test_sector_of_stores_the_real_index_name():
     eq("min_matched=None 時不中止", len(bm.sector_of(["半導體業"], ["半導體業"],
                                                   min_matched=None)), 1)
 
+
+
+# ---- 9. 瞬斷要重試（build 29）----
+
+def test_with_retry():
+    """**2026-12-24 真的掛過一次**：讀櫃買產業別時連線斷在半路，
+    build_market 整支失敗，而那一步是 continue-on-error——workflow 是綠的，
+    market/indices 卻卡在前一天，沒有人會知道。
+    """
+    import http.client, io as _io, urllib.error
+    old_sleep, old_retries, old_wait = bm.time.sleep, bm.RETRIES, bm.RETRY_WAIT
+    slept = []
+    bm.time.sleep = lambda s: slept.append(s)
+    try:
+        # ① 前兩次瞬斷、第三次成功 → 要拿到結果，而且真的試了三次
+        calls = []
+
+        def flaky():
+            calls.append(1)
+            if len(calls) < 3:
+                raise http.client.IncompleteRead(b"x" * 10, 999)
+            return {"ok": True}
+        del slept[:]
+        with quiet():
+            got = bm.with_retry("測試", flaky)
+        eq("瞬斷兩次之後成功 → 拿得到結果", got, {"ok": True})
+        eq("總共試了 3 次", len(calls), 3)
+        # ② 退避是加倍的：2 秒、4 秒
+        eq("退避 2 秒、4 秒（加倍）", slept, [2.0, 4.0])
+
+        # ③ 一直失敗 → 丟出原本的例外，不是吞掉也不是換一個
+        def always():
+            raise http.client.IncompleteRead(b"x", 999)
+        hit = []
+        try:
+            with quiet():
+                bm.with_retry("測試", always)
+        except http.client.IncompleteRead:
+            hit.append("raised")
+        eq("重試用盡 → 把原本的例外丟出來", hit, ["raised"])
+
+        # ④ **4xx 不重試**。那是我們自己送錯網址或參數，重試只是白等三次。
+        def err(code):
+            def f():
+                raise urllib.error.HTTPError("http://x", code, "boom", {}, None)
+            return f
+        for code in (400, 404, 429):
+            calls4 = []
+
+            def f4(c=code):
+                calls4.append(1)
+                err(c)()
+            try:
+                with quiet():
+                    bm.with_retry("測試", f4)
+            except urllib.error.HTTPError:
+                pass
+            eq("HTTP %d 只試一次（不重試）" % code, len(calls4), 1)
+
+        # ⑤ **5xx 要重試**。那是對方的問題，過幾秒通常就好。
+        for code in (500, 502, 503):
+            calls5 = []
+
+            def f5(c=code):
+                calls5.append(1)
+                err(c)()
+            try:
+                with quiet():
+                    bm.with_retry("測試", f5)
+            except urllib.error.HTTPError:
+                pass
+            eq("HTTP %d 會重試到 3 次" % code, len(calls5), 3)
+
+        # ⑥ 讀到一半的 JSON 也算瞬斷（body 被截斷時會長這樣）
+        callsj = []
+
+        def badjson():
+            callsj.append(1)
+            if len(callsj) < 2:
+                raise json.JSONDecodeError("Expecting value", "{trunc", 0)
+            return {"ok": 1}
+        with quiet():
+            bm.with_retry("測試", badjson)
+        eq("截斷的 JSON 會重試", len(callsj), 2)
+
+        # ⑦ **不是暫時性的例外不可以重試**，否則邏輯錯誤會被重複執行三次
+        for exc in (KeyError("k"), SystemExit("中止"), AssertionError("測試不可以連網")):
+            callsx = []
+
+            def fx(e=exc):
+                callsx.append(1)
+                raise e
+            try:
+                with quiet():
+                    bm.with_retry("測試", fx)
+            except BaseException:
+                pass
+            eq("%s 不重試" % type(exc).__name__, len(callsx), 1)
+
+        # ⑧ **log 只准印這四樣**：來源、第幾次、例外的「類別名稱」、等幾秒。
+        #    Actions 的 log 是公開的。印出例外本身、或印出完整網址，都可能夾帶內容。
+        #
+        #    用**整行對比**，不是「有沒有包含某個字串」。後者是空心的：
+        #    突變「把 type(e).__name__ 換成 e」實測**抓不到**，因為
+        #    IncompleteRead 的 str() 本來就不含 body，那三條斷言永遠成立。
+        buf = _io.StringIO()
+        old_out = sys.stdout
+        sys.stdout = buf
+        try:
+            callz = []
+
+            def f8():
+                callz.append(1)
+                if len(callz) < 2:
+                    raise http.client.IncompleteRead(
+                        "2330 台積電 2145".encode("utf-8"), 999)
+                return {"secret": 2145}
+            bm.with_retry("tpex_ind", f8)
+        finally:
+            sys.stdout = old_out
+        eq("log 就是固定的那一行（多印一個字都算洩漏）",
+           buf.getvalue().strip(),
+           "tpex_ind 第 1 次失敗（IncompleteRead），2 秒後重試")
+    finally:
+        bm.time.sleep, bm.RETRIES, bm.RETRY_WAIT = old_sleep, old_retries, old_wait
+
+
+
+def test_fetch_passes_short_label_not_url():
+    """**fetch 傳進 with_retry 的要是短名字，不是完整網址。**
+
+    網址帶著 query string（日期、type…），而 Actions 的 log 是公開的。
+    這條走真的 fetch／post_form，但把 urlopen 換成一定會爆的版本——
+    不連網，只看它印出什麼。
+    """
+    import http.client, io as _io, urllib.request
+    URL = ("https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX"
+           "?date=20261228&type=ALLBUT0999&response=json")
+    SECT = "https://www.tpex.org.tw/www/zh-tw/indexInfo/sectinx"
+
+    def boom(*a, **k):
+        raise http.client.IncompleteRead(b"x", 999)
+
+    old_open, old_sleep = urllib.request.urlopen, bm.time.sleep
+    urllib.request.urlopen = boom
+    bm.time.sleep = lambda s: None
+    try:
+        for name, call, want in (
+                ("fetch", lambda: _REAL["bm_fetch"](URL), "MI_INDEX"),
+                ("post_form", lambda: _REAL["bm_post"](SECT, {"date": "x"}), "sectinx"),
+                ("build_history 的 fetch", lambda: _REAL["bh_fetch"](URL), "MI_INDEX"),
+        ):
+            buf = _io.StringIO()
+            out = sys.stdout
+            sys.stdout = buf
+            try:
+                call()
+            except http.client.IncompleteRead:
+                pass
+            finally:
+                sys.stdout = out
+            got = buf.getvalue()
+            eq("%s 重試兩次（共試三次）" % name, got.count("\u91cd\u8a66"), 2)
+            ok("%s 印短名字 %s" % (name, want), want in got, got)
+            ok("**%s 不可以印出完整網址**" % name,
+               "twse.com.tw" not in got and "tpex.org.tw" not in got, got)
+            ok("**%s 不可以印出 query string**" % name, "20261228" not in got, got)
+    finally:
+        urllib.request.urlopen = old_open
+        bm.time.sleep = old_sleep
+
+
+def test_short_name():
+    """log 用的短名字：去掉 query string（日期之類的參數是雜訊）。"""
+    eq("OpenAPI 路徑取最後一段",
+       bm.short_name("https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O"),
+       "mopsfin_t187ap03_O")
+    eq("帶 query 的要去掉 query",
+       bm.short_name("https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX"
+                     "?date=20261228&type=ALLBUT0999&response=json"), "MI_INDEX")
+    eq("POST 的端點", bm.short_name("https://www.tpex.org.tw/www/zh-tw/indexInfo/sectinx"),
+       "sectinx")
+    eq("結尾有斜線也行", bm.short_name("https://example.com/a/b/"), "b")
+
+
+def test_all_three_scripts_retry():
+    """**三支腳本都要有重試**，不是只有出過事的那一支。
+
+    build_prices.py 更關鍵：它不是 continue-on-error，一次瞬斷會讓整個
+    workflow 失敗，那一天連收盤價都沒有。
+    """
+    import importlib.util as _il
+    for name in ("build_prices", "build_market", "build_history"):
+        mod = _load(name)
+        ok("%s 有 with_retry" % name, callable(getattr(mod, "with_retry", None)))
+        ok("%s 的 fetch 走 with_retry" % name,
+           "with_retry(" in _io_read(".github/scripts/%s.py" % name)
+           .split("def fetch(url):")[1].split("\ndef ")[0])
+    for name in ("build_market", "build_history"):
+        src = _io_read(".github/scripts/%s.py" % name)
+        ok("%s 的 post_form 也走 with_retry" % name,
+           "with_retry(" in src.split("def post_form(url, fields):")[1].split("\ndef ")[0])
+
+
+def _io_read(p):
+    with io.open(os.path.join(ROOT, p), encoding="utf-8") as f:
+        return f.read()
+
+
 def run():
     test_num()
     test_build_market()
@@ -866,6 +1087,10 @@ def run():
     test_tpex_degrades_not_aborts()
     test_two_markets_never_share_one_table()
     test_sector_of_stores_the_real_index_name()
+    test_with_retry()
+    test_fetch_passes_short_label_not_url()
+    test_short_name()
+    test_all_three_scripts_retry()
 
     print("通過 %d 項" % passed)
     if failures:
