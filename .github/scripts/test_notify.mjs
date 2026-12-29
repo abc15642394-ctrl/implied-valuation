@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import {
   decide, loadValuation, loadThresholds, latestRecord, gapAt,
   readSettings, staleDue, daysSince, parseGistState, STALE_PUSH_DAYS,
-  readSecrets, SECRET_KEYS, STALE_SLOT, staleSlotOk
+  readSecrets, SECRET_KEYS, STALE_SLOT, staleSlotOk, slotAnchor
 } from './notify.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -114,7 +114,7 @@ function testStaleSchedule() {
   eq('從沒推過（null）不響', staleDue(null), false);
   eq('門檻常數就是 7', STALE_PUSH_DAYS, 7);
 
-  const now = Date.parse('2026-11-14T12:00:00Z');
+  const now = Date.parse('2026-11-14T12:43:00Z');
   eq('daysSince 算得對', daysSince('2026-11-07T12:00:00Z', now), 7);
   eq('daysSince 吃到 null 回 null', daysSince(null, now), null);
   eq('daysSince 吃到爛字串回 null', daysSince('不是日期', now), null);
@@ -178,7 +178,7 @@ function testDecideCrossing() {
   const run = (oldP, newP, extra = {}) => decide({
     V, th: TH, state: makeState(extra),
     oldPrices: prices(['2330', oldP]), newPrices: prices(['2330', newP]),
-    now: Date.parse('2026-11-14T12:00:00Z'), forceTest: false
+    now: Date.parse('2026-11-14T12:43:00Z'), forceTest: false
   });
 
   eq('沒跨門檻 → 不推', run(mid, mid * 1.01).length, 0);
@@ -200,7 +200,7 @@ function testDecideSkips() {
     V, th: TH, state,
     oldPrices: oldP === null ? {} : prices(['2330', oldP]),
     newPrices: newP === null ? {} : prices(['2330', newP]),
-    now: Date.parse('2026-11-14T12:00:00Z'), forceTest: false
+    now: Date.parse('2026-11-14T12:43:00Z'), forceTest: false
   });
   const mid = FAIR_15;
   let high = mid;
@@ -227,13 +227,13 @@ function testDecideSkips() {
 }
 
 function testDecideStaleAndTest() {
-  const iso = (d) => new Date(Date.parse('2026-11-14T12:00:00Z') - d * 86400000).toISOString();
+  const iso = (d) => new Date(Date.parse('2026-11-14T12:43:00Z') - d * 86400000).toISOString();
   // 這一組測的是「第幾天該響」，所以一律傳**會送的那一槽**；
   // 「哪一槽才送」由 testStaleOneSlotOnly() 單獨測。
   const run = (days, forceTest = false) => decide({
     V, th: TH, state: makeState({ lastPushAt: days === null ? null : iso(days) }),
     oldPrices: prices(['2330', FAIR_15]), newPrices: prices(['2330', FAIR_15]),
-    now: Date.parse('2026-11-14T12:00:00Z'), forceTest, slot: STALE_SLOT
+    now: Date.parse('2026-11-14T12:43:00Z'), forceTest, slot: STALE_SLOT
   });
 
   eq('第 7 天推「太久沒推」', run(7).filter((m) => m.kind === 'stale').length, 1);
@@ -247,7 +247,7 @@ function testDecideStaleAndTest() {
   const both = decide({
     V, th: TH, state: makeState({ lastPushAt: iso(7) }),
     oldPrices: prices(['2330', FAIR_15]), newPrices: prices(['2330', FAIR_15 * 3]),
-    now: Date.parse('2026-11-14T12:00:00Z'), forceTest: true, slot: STALE_SLOT
+    now: Date.parse('2026-11-14T12:43:00Z'), forceTest: true, slot: STALE_SLOT
   });
   const tags = both.map((m) => m.tag);
   eq('三種同時發生時 tag 不重複', tags.length, new Set(tags).size);
@@ -294,7 +294,7 @@ function testBodyDatesAndWording() {
   const mid = FAIR_15;
   const run = (state, oldP, newP) => decide({
     V, th: TH, state, oldPrices: oldP, newPrices: newP,
-    now: Date.parse('2026-11-14T12:00:00Z'), forceTest: false
+    now: Date.parse('2026-11-14T12:43:00Z'), forceTest: false
   }).find((m) => m.kind === 'gap');
 
   // ① 兩檔分屬 11-12 與 11-13（實際的 prices.json 就是這樣：1378 檔 11-12、997 檔 11-13）。
@@ -318,7 +318,7 @@ function testBodyDatesAndWording() {
   const single = decide({
     V, th: TH, state: makeState(),
     oldPrices: prices(['2330', mid]), newPrices: prices(['2330', mid * 0.35]),
-    now: Date.parse('2026-11-14T12:00:00Z'), forceTest: false
+    now: Date.parse('2026-11-14T12:43:00Z'), forceTest: false
   }).find((m) => m.kind === 'gap');
   ok('單檔標題有名稱與分帶', single.title.includes('測試檔') && single.title.includes('低估'),
     single.title);
@@ -510,7 +510,7 @@ function testGistErrorReason() {
 function testForceTestIndependentOfGist() {
   const run = (state, forceTest) => decide({
     V, th: TH, state, oldPrices: {}, newPrices: {},
-    now: Date.parse('2026-11-14T12:00:00Z'), forceTest
+    now: Date.parse('2026-11-14T12:43:00Z'), forceTest
   });
   eq('抓不到 gist（state 為 null）＋勾了測試 → 還是送一則 test',
     run(null, true).map((m) => m.kind), ['test']);
@@ -642,11 +642,11 @@ function testStaleOneSlotOnly() {
     staleSlotOk(STALE_SLOT.replace(/^(\d+)/, (d) => String(Number(d) + 1))), false);
 
   // ③ decide：同一天的三槽，只有一槽會送
-  const iso = (d) => new Date(Date.parse('2026-11-14T12:00:00Z') - d * 86400000).toISOString();
+  const iso = (d) => new Date(Date.parse('2026-11-14T12:43:00Z') - d * 86400000).toISOString();
   const at = (slot, days = 7) => decide({
     V, th: TH, state: makeState({ lastPushAt: iso(days) }),
     oldPrices: prices(['2330', FAIR_15]), newPrices: prices(['2330', FAIR_15]),
-    now: Date.parse('2026-11-14T12:00:00Z'), forceTest: false, slot
+    now: Date.parse('2026-11-14T12:43:00Z'), forceTest: false, slot
   }).filter((m) => m.kind === 'stale').length;
 
   const perSlot = crons.map((c) => at(c));
@@ -665,6 +665,15 @@ function testStaleOneSlotOnly() {
     src.includes("const slot = String(process.env.SLOT || '').trim();"));
   ok('main() 把 slot 傳進 decide()',
     src.includes('now: Date.now(), forceTest, slot'));
+  // **slotAnchor 必須用 Date.UTC，不能用本地時區。**
+  // 這一條刻意讀原始碼：CI 跑在 UTC，那裡本地時區等於 UTC，所以
+  // 「改成 new Date(y,m,d,...)」這個錯誤在 CI 上**行為完全測不出差別**
+  // （本機在 UTC+8 才測得出來）。只有讀原始碼這一條在兩邊都有效。
+  ok('slotAnchor 用 Date.UTC', src.includes('const a = Date.UTC('));
+  ok('slotAnchor 讀的是 getUTC* 系列', src.includes('d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()'));
+  ok('decide 的天數是從錨點算的，不是實際執行時刻',
+    src.includes('daysSince(state && state.lastPushAt, slotAnchor(now, slot))'));
+
   ok('log 有印出這一槽是誰（不然「為什麼沒提醒」在公開 log 上看不出來）',
     src.includes('這一槽：${slot || \'手動觸發\'}'));
   // 這一行會印進**公開**的 log。cron 字串本來就在公開的 workflow 裡，沒有洩漏；
@@ -676,7 +685,7 @@ function testStaleOneSlotOnly() {
   const crossAt = (slot) => decide({
     V, th: TH, state: makeState({ lastPushAt: iso(7) }),
     oldPrices: prices(['2330', FAIR_15]), newPrices: prices(['2330', FAIR_15 * 3]),
-    now: Date.parse('2026-11-14T12:00:00Z'), forceTest: true, slot
+    now: Date.parse('2026-11-14T12:43:00Z'), forceTest: true, slot
   }).map((m) => m.kind);
   ok('非指定槽：落差照送', crossAt('29 8 * * 1-5').includes('gap'),
     JSON.stringify(crossAt('29 8 * * 1-5')));
@@ -684,6 +693,82 @@ function testStaleOneSlotOnly() {
   ok('非指定槽：只有 stale 被擋掉', !crossAt('29 8 * * 1-5').includes('stale'));
   ok('指定槽：三種都在', ['gap', 'test', 'stale']
     .every((k) => crossAt(STALE_SLOT).includes(k)), JSON.stringify(crossAt(STALE_SLOT)));
+
+  // ④b **錨定**：天數從「那一槽該跑的時刻」算，不是實際跑起來的時刻。
+  //      光擋 slot 擋不住「同一槽連兩天」——誤點在 2.1～21.4 小時之間跳，
+  //      同一個 cron 連兩天的實際間隔可以只差 4.7 小時。
+  const H = 3600000;
+  eq('剛好準點 → 錨就是自己',
+    slotAnchor(Date.parse('2026-12-22T12:43:00Z'), STALE_SLOT),
+    Date.parse('2026-12-22T12:43:00Z'));
+  eq('誤點 4.6 小時 → 錨回當天 12:43',
+    slotAnchor(Date.parse('2026-12-22T17:18:26Z'), STALE_SLOT),
+    Date.parse('2026-12-22T12:43:00Z'));
+  eq('誤點 20.3 小時（跨過午夜）→ 還是錨回前一天 12:43',
+    slotAnchor(Date.parse('2026-12-23T09:00:00Z'), STALE_SLOT),
+    Date.parse('2026-12-22T12:43:00Z'));
+  eq('比當天 12:43 早一分鐘 → 錨回前一天',
+    slotAnchor(Date.parse('2026-12-22T12:42:00Z'), STALE_SLOT),
+    Date.parse('2026-12-21T12:43:00Z'));
+  eq('認不得的 cron → 原樣回 now（不可以丟例外讓整支掛掉）',
+    slotAnchor(12345, 'not a cron'), 12345);
+  eq('空字串（手動觸發）→ 原樣回 now', slotAnchor(12345, ''), 12345);
+  eq('undefined → 原樣回 now', slotAnchor(12345, undefined), 12345);
+  eq('分或時超出範圍 → 原樣回 now', slotAnchor(12345, '99 99 * * 1-5'), 12345);
+  // 每一次都錨到整 24 小時的倍數上 ⇒ 連兩次不可能同一個 days
+  const anchors = [
+    '2026-12-21T19:36:36Z', '2026-12-22T17:18:26Z', '2026-12-23T09:00:00Z',
+    '2026-12-23T14:43:00Z', '2026-12-24T23:59:59Z'
+  ].map((t) => slotAnchor(Date.parse(t), STALE_SLOT));
+  ok('任兩個錨點的差都是 24 小時的整數倍',
+    anchors.every((a) => (a - anchors[0]) % (24 * H) === 0), JSON.stringify(anchors));
+
+  // ④c **真的發生過的那兩次**（不是我推算的）。那時還是單一 cron '0 10 * * 1-5'，
+  //      相隔 21.7 小時，兩次都送了 stale：
+  //        run 50882269165  2026-12-21T19:36:36Z  → 1 則（stale）
+  //        run 51121012559  2026-12-22T17:18:26Z  → 1 則（stale）
+  //      把 lastPushAt 設成讓第一次剛好是第 7 天，驗第二次不會再送。
+  const twoRuns = ['2026-12-21T19:36:36Z', '2026-12-22T17:18:26Z'];
+  const gap = (Date.parse(twoRuns[1]) - Date.parse(twoRuns[0])) / H;
+  ok('那兩次確實相隔不到 24 小時（這就是重複的成因）', gap < 24, `${gap.toFixed(1)} 小時`);
+
+  //      重複不是「任何 lastPushAt 都會」——要它落在特定位置：兩次執行之間
+  //      剛好沒有跨過 24 小時的邊界。所以這裡**用程式去找出那個位置**，
+  //      而不是寫死一個我挑的時間（寫死很容易挑到一個根本不會重複的）。
+  const T1 = Date.parse(twoRuns[0]);
+  const T2 = Date.parse(twoRuns[1]);
+  let badPush = null;
+  for (let h = 100; h < 400 && badPush === null; h += 0.25) {
+    const L = T1 - h * H;
+    if (staleDue(daysSince(new Date(L).toISOString(), T1))
+        && staleDue(daysSince(new Date(L).toISOString(), T2))) {
+      badPush = new Date(L).toISOString();
+    }
+  }
+  ok('找得到一個會讓那兩次都響的 lastPushAt（＝重複真的可能發生）',
+    badPush !== null);
+
+  const fire = (pushIso, when) => decide({
+    V, th: TH, state: makeState({ lastPushAt: pushIso }),
+    oldPrices: prices(['2330', FAIR_15]), newPrices: prices(['2330', FAIR_15]),
+    now: when, forceTest: false, slot: STALE_SLOT
+  }).filter((m) => m.kind === 'stale').length;
+
+  // 沒錨定的算法（直接用 daysSince + staleDue，等於修之前的 decide）
+  const rawFired = [T1, T2]
+    .map((t) => (staleDue(daysSince(badPush, t)) ? 1 : 0))
+    .reduce((a, b) => a + b, 0);
+  eq('**修之前：那兩次都會響**（使用者被震兩次）', rawFired, 2);
+
+  // 現在的 decide（有 slot ＋ 有錨定）
+  const nowFired = [T1, T2].map((t) => fire(badPush, t)).reduce((a, b) => a + b, 0);
+  eq('**修之後：只響一次**', nowFired, 1);
+
+  // 錨定之後兩次的 days 必定差 1，所以不可能同時命中 7 的倍數
+  const anchored = [T1, T2].map((t) => daysSince(badPush, slotAnchor(t, STALE_SLOT)));
+  eq('錨定後兩次的 days 差 1', anchored[1] - anchored[0], 1);
+  const raw = [T1, T2].map((t) => daysSince(badPush, t));
+  eq('沒錨定的話兩次的 days 相同', raw[0], raw[1]);
 
   // ⑤ 真正的回歸情境：build 29 實測的那三個時間點。
   //    lastPushAt = 2026-12-22T10:00Z，三槽分別落在 days = 6／7／7。

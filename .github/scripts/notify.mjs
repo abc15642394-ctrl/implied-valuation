@@ -198,6 +198,43 @@ export function staleDue(days) {
 // 地方是他那份 secret gist——那會跟他自己的推送打架，絕對不划算。
 export const STALE_SLOT = '43 12 * * 1-5';   // UTC → 台北 20:43
 
+// 把「現在」錨到**這一槽原本該跑的時刻**，而不是它實際跑起來的時刻。
+//
+// ## 為什麼光是指定一槽還不夠
+//
+// `daysSince` 是 (now − lastPushAt) / 24h 取整，而排程的誤點在 2.1～21.4 小時
+// 之間跳（29 次實測）。同一個 cron 連兩天的實際執行時刻因此可以只差 4.7 小時
+// ——**遠小於 24 小時，所以兩次落在同一個 days 值裡，那一則就送兩次**。
+//
+// 這不是 build 29 的三槽造成的。實際發生過，那時還是單一 cron：
+//     run 50882269165  2026-12-21T19:36:36Z  → 送 1 則（stale）
+//     run 51121012559  2026-12-22T17:18:26Z  → 送 1 則（stale）  ← 相隔 21.7 小時
+//
+// ## 錨定之後
+//
+// 每一次執行都算回「自己那一天的 12:43 UTC」，所以連續兩次的差必定是
+// 24 小時的整數倍，**不可能再落在同一個 days**。誤點多久都一樣。
+//   2026-12-21T19:36（誤點 6.9h）→ 錨 2026-12-21T12:43
+//   2026-12-22T17:18（誤點 4.6h）→ 錨 2026-12-22T12:43
+//   2026-12-23T09:00（誤點 20.3h，還是 12-22 那一槽）→ 錨 2026-12-22T12:43
+//
+// 只有誤點超過 24 小時才可能兩次錨到同一天，而 GitHub 是直接丟掉而不是
+// 延後那麼久（實測最久 21.4 小時）。
+//
+// 認不得的 cron（或手動觸發的空字串）直接回 now——那些情況本來就不送 stale，
+// 錨不錨都不影響結果，但不可以在這裡丟例外而讓整個通知腳本掛掉。
+export function slotAnchor(nowMs, cron) {
+  const m = /^\s*(\d{1,2})\s+(\d{1,2})\s/.exec(typeof cron === 'string' ? cron : '');
+  if (!m) return nowMs;
+  const min = Number(m[1]);
+  const hour = Number(m[2]);
+  if (!(min >= 0 && min < 60 && hour >= 0 && hour < 24)) return nowMs;
+  const d = new Date(nowMs);
+  if (!Number.isFinite(d.getTime())) return nowMs;
+  const a = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), hour, min, 0, 0);
+  return a <= nowMs ? a : a - 86400000;
+}
+
 // ⚠️ **這個字串必須跟 prices.yml 裡的某一個 cron 逐字相同。**
 // 不同的話提醒會**完全不響，而且沒有任何地方看得出來**——正好是 build 29 要修的
 // 那種默默失敗。`test_notify.mjs` 會讀 workflow 驗這件事，不要只靠這行註解。
@@ -300,7 +337,10 @@ export function decide({ V, th, state, oldPrices, newPrices, now, forceTest, slo
 
   // **slot 沒給就是不送。** 刻意不是「沒給就照送」：那樣的話 workflow 哪天漏掉
   // 這個環境變數，會安靜地退回成一天震兩次。寧可讓測試去鎖住 workflow 有傳。
-  const days = daysSince(state && state.lastPushAt, now);
+  //
+  // 天數一律從**那一槽該跑的時刻**算起，不是實際跑起來的時刻（見 slotAnchor）。
+  // 兩道守門缺一不可：slot 擋「同一天的三槽」，錨定擋「同一槽連兩天」。
+  const days = daysSince(state && state.lastPushAt, slotAnchor(now, slot));
   if (staleDue(days) && staleSlotOk(slot)) {
     out.push({
       kind: 'stale',
