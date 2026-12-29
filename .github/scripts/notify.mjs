@@ -166,6 +166,49 @@ export function staleDue(days) {
     && (days - STALE_PUSH_DAYS) % 7 === 0;
 }
 
+// ---- 「太久沒推」只由固定的一槽送 ----
+//
+// ## 為什麼需要這個
+//
+// build 29 把排程從一天一槽改成三槽（因為 GitHub 會整天不觸發，見 prices.yml）。
+// 而 `daysSince` 算的是**滾動 24 小時**，不是日曆天——所以同一天的兩槽
+// 有可能落在同一個 `days` 值裡。實測（lastPushAt = 2026-12-22T10:00Z）：
+//
+//     台北 16:29（槽1）→ days=6 → 不響
+//     台北 20:43（槽2）→ days=7 → **響**
+//     台北 00:11（槽3）→ days=7 → **響**
+//
+// `tag: 'iv-stale'` 會讓手機上只留一則（後到的取代前一則），**但會震兩次**。
+// 落差那一種不會重複，因為它比的是「上一次 commit 的 prices.json → 這一次」，
+// 第一槽寫檔之後第二槽的 old 就等於 new，自然算不出跨門檻。只有這一種會。
+//
+// ## 為什麼是第二槽
+//
+// **不是第一槽**：台北 16:29 是最早的，最可能遇到兩個市場的收盤日期還沒對齊
+// （`build_prices.py` 的 `NotReadyYet`）→ `ready=false` → 連通知這一步都被
+// workflow 的 `if:` 跳過，提醒會整週不見。
+// **不是第三槽**：台北 00:11 準點的話是半夜。
+// 第二槽台北 20:43，兩個市場早就都發布了，準點的話是晚上。
+//
+// ## 代價，講清楚
+//
+// 這一槽被 GitHub 丟掉的那一週（實測整天不觸發的機率不低）**就不會提醒**，
+// 要等下一個 7 天。拿「偶爾晚一週」換「不會重複震」。
+// 沒有不花代價的解法：要真正做到「一天只響一次」需要一份狀態檔，而唯一能寫的
+// 地方是他那份 secret gist——那會跟他自己的推送打架，絕對不划算。
+export const STALE_SLOT = '43 12 * * 1-5';   // UTC → 台北 20:43
+
+// ⚠️ **這個字串必須跟 prices.yml 裡的某一個 cron 逐字相同。**
+// 不同的話提醒會**完全不響，而且沒有任何地方看得出來**——正好是 build 29 要修的
+// 那種默默失敗。`test_notify.mjs` 會讀 workflow 驗這件事，不要只靠這行註解。
+//
+// 手動觸發（workflow_dispatch）時 `github.event.schedule` 是空的 → 不送。
+// 手動跑通常是補資料或驗 CI，不該因此去震他的手機（2026-12-29 驗 build 29 時
+// 就這樣送出了一則）。要測通知有「送一則測試通知」那個選項，走 forceTest。
+export function staleSlotOk(slot) {
+  return typeof slot === 'string' && slot.trim() === STALE_SLOT;
+}
+
 /**
  * 純函式：決定要送哪些通知。不碰網路、不碰 secret、不印任何東西。
  *
@@ -174,7 +217,7 @@ export function staleDue(days) {
  *   (b) 用 currentPrice 當基準的話，他不按「帶入」就會天天收到同一則；
  *   (c) 不需要任何狀態檔，所以不必把他的估值 commit 進這個公開 repo。
  */
-export function decide({ V, th, state, oldPrices, newPrices, now, forceTest }) {
+export function decide({ V, th, state, oldPrices, newPrices, now, forceTest, slot }) {
   const out = [];
 
   if (forceTest) {
@@ -255,8 +298,10 @@ export function decide({ V, th, state, oldPrices, newPrices, now, forceTest }) {
     });
   }
 
+  // **slot 沒給就是不送。** 刻意不是「沒給就照送」：那樣的話 workflow 哪天漏掉
+  // 這個環境變數，會安靜地退回成一天震兩次。寧可讓測試去鎖住 workflow 有傳。
   const days = daysSince(state && state.lastPushAt, now);
-  if (staleDue(days)) {
+  if (staleDue(days) && staleSlotOk(slot)) {
     out.push({
       kind: 'stale',
       tag: 'iv-stale',
@@ -407,6 +452,9 @@ async function main() {
   // 2026-11-16 那次手動測試加上四次排程全部靜默，就是這個順序造成的。
   const forceTest = String(process.env.FORCE_TEST || '').trim().toLowerCase() === 'true';
 
+  // 這一槽是哪一個 cron。workflow 傳 `github.event.schedule`；手動觸發時是空字串。
+  const slot = String(process.env.SLOT || '').trim();
+
   let state = null;
   try {
     state = await fetchGist(sec.GIST_ID);
@@ -430,13 +478,18 @@ async function main() {
   const messages = decide({
     V: loadValuation(), th, state,
     oldPrices: oldPrices || {}, newPrices,
-    now: Date.now(), forceTest
+    now: Date.now(), forceTest, slot
   });
 
   // 從這裡開始到結束，log 只准出現數字與固定字串。
   // state 可能是 null（抓 gist 失敗但勾了測試通知），所以不能直接讀 .stocks。
   console.log(`追蹤 ${((state && state.stocks) || []).length} 檔；決定要送 ${messages.length} 則`
     + `（${messages.map((m) => m.kind).join('／') || '無'}）；訂閱 ${subs.length} 個`);
+
+  // **這一行是刻意無條件印的。** 不重算一次條件（那會變成第二份邏輯遲早分歧），
+  // 只把「這一槽是誰、哪一槽負責那則提醒」攤開來，讓「為什麼這次沒提醒」
+  // 在公開 log 上看得出來。cron 字串本來就寫在公開的 workflow 裡，沒有洩漏。
+  console.log(`這一槽：${slot || '手動觸發'}；「電腦太久沒推」的提醒只由 ${STALE_SLOT} 那一槽送`);
 
   if (!messages.length) return 0;
 

@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import {
   decide, loadValuation, loadThresholds, latestRecord, gapAt,
   readSettings, staleDue, daysSince, parseGistState, STALE_PUSH_DAYS,
-  readSecrets, SECRET_KEYS
+  readSecrets, SECRET_KEYS, STALE_SLOT, staleSlotOk
 } from './notify.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -228,10 +228,12 @@ function testDecideSkips() {
 
 function testDecideStaleAndTest() {
   const iso = (d) => new Date(Date.parse('2026-11-14T12:00:00Z') - d * 86400000).toISOString();
+  // 這一組測的是「第幾天該響」，所以一律傳**會送的那一槽**；
+  // 「哪一槽才送」由 testStaleOneSlotOnly() 單獨測。
   const run = (days, forceTest = false) => decide({
     V, th: TH, state: makeState({ lastPushAt: days === null ? null : iso(days) }),
     oldPrices: prices(['2330', FAIR_15]), newPrices: prices(['2330', FAIR_15]),
-    now: Date.parse('2026-11-14T12:00:00Z'), forceTest
+    now: Date.parse('2026-11-14T12:00:00Z'), forceTest, slot: STALE_SLOT
   });
 
   eq('第 7 天推「太久沒推」', run(7).filter((m) => m.kind === 'stale').length, 1);
@@ -245,7 +247,7 @@ function testDecideStaleAndTest() {
   const both = decide({
     V, th: TH, state: makeState({ lastPushAt: iso(7) }),
     oldPrices: prices(['2330', FAIR_15]), newPrices: prices(['2330', FAIR_15 * 3]),
-    now: Date.parse('2026-11-14T12:00:00Z'), forceTest: true
+    now: Date.parse('2026-11-14T12:00:00Z'), forceTest: true, slot: STALE_SLOT
   });
   const tags = both.map((m) => m.tag);
   eq('三種同時發生時 tag 不重複', tags.length, new Set(tags).size);
@@ -603,6 +605,111 @@ async function testMissingSecretsExitZero() {
 
 // ---- 跑 ----
 
+// ---- 4b.「太久沒推」一天只能響一次：只由固定的一槽送 ----
+//
+// build 29 把排程改成三槽之後帶出來的回歸。`daysSince` 算的是**滾動 24 小時**，
+// 不是日曆天，所以同一天的兩槽可能落在同一個 days 值裡 → 同一則送兩次。
+// `tag: 'iv-stale'` 讓畫面上只留一則，但手機會震兩次。
+
+function testStaleOneSlotOnly() {
+  // ① 這個常數必須跟 workflow 裡的某一個 cron 逐字相同。
+  //    **不同的話提醒會完全不響，而且沒有任何地方看得出來**——正好是 build 29
+  //    要修的那種默默失敗，所以這一條是整組裡最重要的。
+  const wf = fs.readFileSync(path.join(ROOT, '.github/workflows/prices.yml'), 'utf8');
+  const crons = [...wf.matchAll(/^\s*-\s*cron:\s*'([^']+)'/gm)].map((m) => m[1]);
+  eq('workflow 就是三個 cron', crons.length, 3);
+  ok('STALE_SLOT 逐字等於其中一個 cron', crons.includes(STALE_SLOT),
+    `STALE_SLOT=${JSON.stringify(STALE_SLOT)} crons=${JSON.stringify(crons)}`);
+  ok('workflow 有把 github.event.schedule 當 SLOT 傳進來',
+    /SLOT:\s*\$\{\{\s*github\.event\.schedule\s*\}\}/.test(wf));
+  // 通知那一步真的有 SLOT（而不是別的步驟有）
+  const notifyStep = wf.slice(wf.indexOf('- name: 送收盤通知'));
+  ok('SLOT 是掛在「送收盤通知」那一步上',
+    notifyStep.slice(0, notifyStep.indexOf('run:')).includes('SLOT:'));
+
+  // ② staleSlotOk 本身
+  eq('指定的那一槽 → true', staleSlotOk(STALE_SLOT), true);
+  for (const other of crons.filter((c) => c !== STALE_SLOT)) {
+    eq(`另外那一槽（${other}）→ false`, staleSlotOk(other), false);
+  }
+  eq('手動觸發（空字串）→ false', staleSlotOk(''), false);
+  eq('沒傳（undefined）→ false', staleSlotOk(undefined), false);
+  eq('傳 null → false', staleSlotOk(null), false);
+  eq('傳數字 → false', staleSlotOk(0), false);
+  eq('前後有空白也算同一槽（workflow 的值可能帶空白）',
+    staleSlotOk('  ' + STALE_SLOT + '  '), true);
+  eq('只差一個字就不是（擋住「改了 cron 卻忘了改這裡」）',
+    staleSlotOk(STALE_SLOT.replace(/^(\d+)/, (d) => String(Number(d) + 1))), false);
+
+  // ③ decide：同一天的三槽，只有一槽會送
+  const iso = (d) => new Date(Date.parse('2026-11-14T12:00:00Z') - d * 86400000).toISOString();
+  const at = (slot, days = 7) => decide({
+    V, th: TH, state: makeState({ lastPushAt: iso(days) }),
+    oldPrices: prices(['2330', FAIR_15]), newPrices: prices(['2330', FAIR_15]),
+    now: Date.parse('2026-11-14T12:00:00Z'), forceTest: false, slot
+  }).filter((m) => m.kind === 'stale').length;
+
+  const perSlot = crons.map((c) => at(c));
+  eq('三槽加起來只送一則（先前是兩則）', perSlot.reduce((a, b) => a + b, 0), 1);
+  eq('而且就是指定的那一槽', crons[perSlot.indexOf(1)], STALE_SLOT);
+  eq('手動觸發不送（驗 CI 不該震他的手機）', at(''), 0);
+  eq('沒傳 slot 不送（workflow 漏傳要變成「不送」，不是「照送」）',
+    at(undefined), 0);
+
+  // ③b **main() 真的有把 slot 接進 decide()。**
+  //     decide() 是純函式所以測得到，但 main() 碰網路與 secret，測不到——
+  //     而「邏輯寫對了卻沒接上去」正是這個專案第 39 課踩過的那一型
+  //     （測試函式寫好卻沒加進 run()，測試照樣全綠）。所以這裡讀原始碼。
+  const src = fs.readFileSync(path.join(ROOT, '.github/scripts/notify.mjs'), 'utf8');
+  ok('main() 從 process.env.SLOT 讀這一槽',
+    src.includes("const slot = String(process.env.SLOT || '').trim();"));
+  ok('main() 把 slot 傳進 decide()',
+    src.includes('now: Date.now(), forceTest, slot'));
+  ok('log 有印出這一槽是誰（不然「為什麼沒提醒」在公開 log 上看不出來）',
+    src.includes('這一槽：${slot || \'手動觸發\'}'));
+  // 這一行會印進**公開**的 log。cron 字串本來就在公開的 workflow 裡，沒有洩漏；
+  // 但不可以把天數印出去——那是他的備份習慣。
+  ok('那一行沒有把 days 印出去',
+    !/這一槽：[^`]*\$\{days\}/.test(src));
+
+  // ④ 這道守門只擋 stale，不可以把別的也擋掉
+  const crossAt = (slot) => decide({
+    V, th: TH, state: makeState({ lastPushAt: iso(7) }),
+    oldPrices: prices(['2330', FAIR_15]), newPrices: prices(['2330', FAIR_15 * 3]),
+    now: Date.parse('2026-11-14T12:00:00Z'), forceTest: true, slot
+  }).map((m) => m.kind);
+  ok('非指定槽：落差照送', crossAt('29 8 * * 1-5').includes('gap'),
+    JSON.stringify(crossAt('29 8 * * 1-5')));
+  ok('非指定槽：測試通知照送', crossAt('29 8 * * 1-5').includes('test'));
+  ok('非指定槽：只有 stale 被擋掉', !crossAt('29 8 * * 1-5').includes('stale'));
+  ok('指定槽：三種都在', ['gap', 'test', 'stale']
+    .every((k) => crossAt(STALE_SLOT).includes(k)), JSON.stringify(crossAt(STALE_SLOT)));
+
+  // ⑤ 真正的回歸情境：build 29 實測的那三個時間點。
+  //    lastPushAt = 2026-12-22T10:00Z，三槽分別落在 days = 6／7／7。
+  const push = '2026-12-22T10:00:00.000Z';
+  const slots = [
+    ['29 8 * * 1-5', '2026-12-29T08:29:00Z', 6],
+    ['43 12 * * 1-5', '2026-12-29T12:43:00Z', 7],
+    ['11 16 * * 1-5', '2026-12-29T16:11:00Z', 7]
+  ];
+  let fired = 0;
+  for (const [slot, when, wantDays] of slots) {
+    const nowMs = Date.parse(when);
+    eq(`${slot} 的 days 是 ${wantDays}`, daysSince(push, nowMs), wantDays);
+    const n = decide({
+      V, th: TH, state: makeState({ lastPushAt: push }),
+      oldPrices: prices(['2330', FAIR_15]), newPrices: prices(['2330', FAIR_15]),
+      now: nowMs, forceTest: false, slot
+    }).filter((m) => m.kind === 'stale').length;
+    fired += n;
+  }
+  eq('**那一天總共只響一次**（修之前是兩次）', fired, 1);
+  ok('槽2 與槽3 的 days 相同（這就是重複的成因，不是我猜的）',
+    daysSince(push, Date.parse('2026-12-29T12:43:00Z'))
+    === daysSince(push, Date.parse('2026-12-29T16:11:00Z')));
+}
+
 const run = async () => {
   testFoundations();
   testLatestRecord();
@@ -610,6 +717,7 @@ const run = async () => {
   testStaleSchedule();
   testDecideCrossing();
   testDecideSkips();
+  testStaleOneSlotOnly();
   testDecideStaleAndTest();
   testBodyDatesAndWording();
   testGistParseNoLeak();

@@ -28,9 +28,9 @@
   另有 `.github/scripts/`：`build_prices.py`（311 行，抓收盤）、`build_market.py`（665 行，
   本益比／EPS／月營收／產業別／**兩個市場的類股指數**）、`build_history.py`（402 行，
   每日漲跌幅＋兩個指數）、`notify.mjs`（發通知），以及**六套測試**：
-  `test_notify.mjs`（293 項）／`test_market.py`（243 項）／`test_groups.mjs`（214 項）／
+  `test_notify.mjs`（335 項）／`test_market.py`（243 項）／`test_groups.mjs`（214 項）／
   `test_store.mjs`（126 項）／`test_match.mjs`（78 項）／`test_prices.py`（97 項）。
-  合計 **1051 項**，每一條都做過突變測試。
+  合計 **1093 項**，每一條都做過突變測試。
   唯一的執行期依賴是 `web-push@3.6.7`，只有 Actions 的通知腳本用到。
 - **四個分頁**：追蹤清單／隱含總表／AI insight／**族群**（build 27 新增）。
 - **`docs/` 底下的資料檔**（全部由 Actions 每個交易日重建）：
@@ -268,9 +268,9 @@ gist 的內容是檔案，壞成什麼樣都有可能。修法是只在它是數
 兩個測試檔、`通知設定指南.md`、`README.md`——從來沒讀回來過，
 第三輪就是讀那五個的 diff 才抓到的。檔案清單是從 commit `6db2ab0` 核對的。）
 
-**測試（build 23 起逐包累積，目前六套）**：`test_notify.mjs` 293 項、
+**測試（build 23 起逐包累積，目前六套）**：`test_notify.mjs` 335 項、
 `test_market.py` 243 項、`test_groups.mjs` 214 項、`test_store.mjs` 126 項、
-`test_match.mjs` 78 項、`test_prices.py` 97 項，合計 **1051 項**。
+`test_match.mjs` 78 項、`test_prices.py` 97 項，合計 **1093 項**。
 （build 26 時是四套 500 項；第 7 包新增 `test_market.py` 與 `test_groups.mjs`，
 並擴充了 `test_store.mjs` 與 `test_match.mjs`。）
 都不裝東西、不碰網路、不需要 secret，workflow 最後一步會跑。
@@ -517,6 +517,14 @@ LINE 訊息比對的四個守門規則、斷言不可以依賴「某一檔今天
   `$('x').textContent = '...**...'` 都會紅。改成 `innerHTML` 的那一處是固定字串、
   沒有插入任何資料；帶了官方名稱的 `impliedTitle` 仍然是 `textContent`，不准改。
 
+42. **❌ 「純函式測綠了就代表功能會動」**（2026-12-30）→ 修「一天響兩次」時，
+  `decide()` 的 `slot` 守門、`staleSlotOk()`、workflow 的 `SLOT` 全部測到了，
+  **但把 `main()` 裡傳給 `decide()` 的 `slot` 拿掉，335 項照樣全綠**。
+  純函式測得到、`main()` 碰網路與 secret 測不到，中間那條接線就這樣漏掉了。
+  跟第 39 課（測試函式寫好卻沒加進 `run()`）是同一型：**零件都對，就是沒接上**。
+  現在有三條讀 `notify.mjs` 原始碼的斷言鎖住那條接線。
+  **純函式的覆蓋率不等於功能的覆蓋率——接線要單獨鎖。**
+
 ## 5. 待使用者回覆的問題
 
 **已完成（不再待回覆）**：
@@ -632,6 +640,27 @@ python3 .github/scripts/test_prices.py   #  97 項（build 26 新增）
 > 這一條現在由 `testMainCardColumns()` 自動擋。
 
 ## 更新紀錄
+
+- **2026-12-30：修掉 build 29 帶出來的回歸——「電腦太久沒推」一天會響兩次。**
+  三槽排程加上 `daysSince` 算的是**滾動 24 小時而非日曆天**，所以同一天的兩槽
+  可能落在同一個 `days` 值裡。實測（`lastPushAt` = 2026-12-22T10:00Z）：
+  槽1 台北 16:29 → `days=6` 不響、**槽2 台北 20:43 → `days=7` 響**、
+  **槽3 台北 00:11 → `days=7` 也響**。`tag: 'iv-stale'` 讓畫面上只留一則，
+  但手機會震兩次。落差那一種不受影響——它比的是「上一次 commit 的 prices.json
+  → 這一次」，第一槽寫檔後第二槽的 old 就等於 new，自然算不出跨門檻。
+  **修法**：`notify.mjs` 新增 `STALE_SLOT`（＝`'43 12 * * 1-5'`，台北 20:43）
+  與 `staleSlotOk()`，`decide()` 多吃一個 `slot`，workflow 把
+  `github.event.schedule` 當 `SLOT` 傳進來。
+  **為什麼是第二槽**：第一槽（台北 16:29）最早，最可能遇到兩市場日期還沒對齊
+  → `ready=false` → 通知整步被 `if:` 跳過，提醒會整週不見；第三槽（台北 00:11）
+  準點的話是半夜。第二槽那時兩個市場早就發布了，準點是晚上。
+  **代價講清楚**：第二槽被 GitHub 丟掉的那一週就不提醒，要等下一個 7 天。
+  沒有不花代價的解法——真正「一天只響一次」需要狀態檔，而唯一能寫的地方是
+  他那份 secret gist，會跟他自己的推送打架。
+  **手動觸發（`workflow_dispatch`）也不送**：手動跑通常是補資料或驗 CI，
+  不該因此震他的手機（2026-12-29 驗 build 29 時就這樣送出了一則，
+  這個回歸就是那樣發現的）。要測通知走「送一則測試通知」那個選項。
+  測試 1051 → **1093 項**，10 次突變測試，其中 1 次抓到我自己的問題（第 42 課）。
 
 - **2026-12-29：build 30——族群頁成員表加「官方隱含」「我的隱含」兩欄。**
   使用者要「照今天的收盤價、對照 EPS，算今天的隱含」。官方近四季 EPS

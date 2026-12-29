@@ -147,6 +147,11 @@ jobs:
           VAPID_SUBJECT: ${{ secrets.VAPID_SUBJECT }}
           PUSH_SUB: ${{ secrets.PUSH_SUB }}
           FORCE_TEST: ${{ inputs.test_push }}
+          # 這一槽是哪一個 cron。手動觸發時是空字串。
+          # **notify.mjs 的 STALE_SLOT 必須跟上面某一個 cron 逐字相同**——
+          # 「電腦太久沒推」那一則只由那一槽送，否則三槽會讓同一天震兩次
+          # （daysSince 算的是滾動 24 小時，不是日曆天）。
+          SLOT: ${{ github.event.schedule }}
         run: node .github/scripts/notify.mjs --new docs/prices.json --old /tmp/prev.json
 
       # 六套純函式的測試，不裝東西、不碰網路、不需要 secret。放在最後：
